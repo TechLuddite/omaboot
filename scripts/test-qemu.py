@@ -226,7 +226,7 @@ def main() -> int:
 
         full_log = "".join(output_lines)
         for check_name, needle in [
-            ("omaboot startup", "[omaboot] Omaboot "),
+            ("omaboot startup", "Omaboot "),
             ("root partition discovery", "discovered root=Some(\"/dev/vda1\")"),
             ("snapper snapshot discovery", "found 2 Snapper snapshot(s)"),
             ("menu lists snapshot #2", "[SNAP #2] Snapshot #2: before kernel test"),

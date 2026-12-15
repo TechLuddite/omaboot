@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 const PROBE_BTRFS_DIR: &str = "/run/omaboot/btrfs";
 const PROBE_BOOT_DIR: &str = "/run/omaboot/boot";
 const STAGE_KEXEC_DIR: &str = "/run/omaboot/stage";
+const BOOT_LOG_PATH: &str = "/run/omaboot/boot.log";
 const NEWROOT_DIR: &str = "/newroot";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +31,7 @@ pub struct RuntimeConfig {
     pub timeout_secs: u32,
     pub rotate: Option<Rotation>,
     pub force_recovery: bool,
+    pub console_input: bool,
     pub rootflags_override: Option<String>,
     pub init_binary: String,
 }
@@ -43,6 +45,7 @@ impl Default for RuntimeConfig {
             timeout_secs: 5,
             rotate: None,
             force_recovery: false,
+            console_input: false,
             rootflags_override: None,
             init_binary: "/sbin/init".to_string(),
         }
@@ -75,6 +78,8 @@ pub fn parse_cmdline(cmdline: &str) -> RuntimeConfig {
             }
         } else if token == "omaboot.recovery=1" || token == "omaboot.recovery" {
             cfg.force_recovery = true;
+        } else if token == "omaboot.console_input=1" || token == "omaboot.console_input" {
+            cfg.console_input = true;
         } else if let Some(val) = token.strip_prefix("omaboot.init=") {
             if !val.is_empty() {
                 cfg.init_binary = val.to_string();
@@ -89,10 +94,25 @@ pub fn parse_cmdline(cmdline: &str) -> RuntimeConfig {
 }
 
 fn log_console(msg: &str) {
+    let uptime = fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|s| s.split_whitespace().next().map(str::to_string))
+        .unwrap_or_else(|| "0.00".to_string());
+    let line = format!("[omaboot {uptime}s] {msg}\n");
+
     if let Ok(mut f) = OpenOptions::new().write(true).open("/dev/console") {
-        let _ = writeln!(f, "[omaboot] {msg}");
+        let _ = f.write_all(line.as_bytes());
     } else {
-        eprintln!("[omaboot] {msg}");
+        eprint!("{line}");
+    }
+
+    let _ = fs::create_dir_all("/run/omaboot");
+    if let Ok(mut lf) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(BOOT_LOG_PATH)
+    {
+        let _ = lf.write_all(line.as_bytes());
     }
 }
 
@@ -253,33 +273,42 @@ pub fn run_initramfs() -> ! {
     );
 
     // Wait briefly for DRM fbdev (`msmdrmfb` on SM8550 probes ~400 ms after UFS `sda18`).
-    let _ = wait_for_path("/dev/fb0", Duration::from_secs(3));
-    let mut fb = Framebuffer::open("/dev/fb0", cfg.rotate).ok();
-    if let Some(ref f) = fb {
-        let (lw, lh) = f.logical_size();
-        log_console(&format!(
-            "fb0 ready: phys={}x{} stride={} bpp={} rgb=({}/{},{}/{},{}/{}) logical={}x{} rot={:?}",
-            f.geom.phys_width,
-            f.geom.phys_height,
-            f.geom.stride_bytes,
-            f.geom.bytes_per_pixel * 8,
-            f.geom.red.offset,
-            f.geom.red.length,
-            f.geom.green.offset,
-            f.geom.green.length,
-            f.geom.blue.offset,
-            f.geom.blue.length,
-            lw,
-            lh,
-            f.rotation
-        ));
-    } else {
-        log_console("fb0 unavailable, using console output");
-    }
+    let fb_appeared = wait_for_path("/dev/fb0", Duration::from_secs(3));
+    log_console(&format!("/dev/fb0 exists={fb_appeared}"));
+    let mut fb = match Framebuffer::open("/dev/fb0", cfg.rotate) {
+        Ok(f) => {
+            let (lw, lh) = f.logical_size();
+            log_console(&format!(
+                "fb0 ready: phys={}x{} stride={} bpp={} rgb=({}/{},{}/{},{}/{}) logical={}x{} rot={:?}",
+                f.geom.phys_width,
+                f.geom.phys_height,
+                f.geom.stride_bytes,
+                f.geom.bytes_per_pixel * 8,
+                f.geom.red.offset,
+                f.geom.red.length,
+                f.geom.green.offset,
+                f.geom.green.length,
+                f.geom.blue.offset,
+                f.geom.blue.length,
+                lw,
+                lh,
+                f.rotation
+            ));
+            Some(f)
+        }
+        Err(err) => {
+            log_console(&format!("fb0 open failed: {err}"));
+            None
+        }
+    };
 
     let theme = Theme::default();
-    let mux = InputMux::open(true);
-    log_console(&format!("input mux opened {} evdev device(s)", mux.device_count()));
+    let mux = InputMux::open(cfg.console_input);
+    log_console(&format!(
+        "input mux opened {} evdev device(s): {:?}",
+        mux.device_count(),
+        mux.device_summaries()
+    ));
 
     let mut last_tick = Instant::now();
     let mut dirty = true;
@@ -300,9 +329,11 @@ pub fn run_initramfs() -> ! {
             dirty = false;
         }
 
-        if let Some(input) = mux.poll_input(100) {
+        if let Some((input, src)) = mux.poll_input(100) {
+            log_console(&format!("input {:?} from {src}", input));
             dirty = true;
             if let Some(target) = menu.handle_input(input) {
+                log_console(&format!("selected target: {target:?}"));
                 break target;
             }
         }
@@ -311,6 +342,7 @@ pub fn run_initramfs() -> ! {
             last_tick = Instant::now();
             dirty = true;
             if let Some(target) = menu.tick_second() {
+                log_console(&format!("countdown expired -> {target:?}"));
                 break target;
             }
         }
