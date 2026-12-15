@@ -1,41 +1,13 @@
-//! Software RGBA framebuffer renderer for DRM/KMS, `/dev/fb0`, and offscreen PPM previews.
+//! Software RGBA framebuffer renderer for DRM/KMS, `/dev/fb0`, Plymouth assets, and previews.
 
 use crate::font::{self, GLYPH_HEIGHT, GLYPH_WIDTH};
-use crate::logo::{self, Rgba, LOGO_GRID, LOGO_HEIGHT, LOGO_WIDTH};
+use crate::logo::{Rgba, LOGO_GRID, LOGO_HEIGHT, LOGO_WIDTH};
 use crate::menu::BootMenu;
-use std::fs::File;
+use crate::png::{rotate_ccw_90, write_png};
+pub use crate::theme::Theme;
+use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::Path;
-
-pub struct Theme {
-    pub bg: Rgba,
-    pub panel: Rgba,
-    pub panel_border: Rgba,
-    pub accent: Rgba,
-    pub selected_bg: Rgba,
-    pub selected_border: Rgba,
-    pub text: Rgba,
-    pub muted: Rgba,
-    pub badge_bg: Rgba,
-    pub badge_text: Rgba,
-}
-
-impl Default for Theme {
-    fn default() -> Self {
-        Self {
-            bg: Rgba::rgb(0x0b, 0x0f, 0x14),
-            panel: Rgba::rgb(0x13, 0x1a, 0x22),
-            panel_border: Rgba::rgb(0x28, 0x35, 0x45),
-            accent: Rgba::rgb(0x6e, 0xe7, 0xb7),
-            selected_bg: Rgba::rgb(0x16, 0x2a, 0x26),
-            selected_border: Rgba::rgb(0x6e, 0xe7, 0xb7),
-            text: Rgba::rgb(0xe5, 0xed, 0xf5),
-            muted: Rgba::rgb(0x94, 0xa3, 0xb8),
-            badge_bg: Rgba::rgb(0x1e, 0x29, 0x3b),
-            badge_text: Rgba::rgb(0xcb, 0xd5, 0xe1),
-        }
-    }
-}
 
 pub struct Canvas {
     pub width: usize,
@@ -80,7 +52,15 @@ impl Canvas {
         }
     }
 
-    pub fn stroke_rect(&mut self, x: usize, y: usize, w: usize, h: usize, thickness: usize, color: Rgba) {
+    pub fn stroke_rect(
+        &mut self,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        thickness: usize,
+        color: Rgba,
+    ) {
         if w == 0 || h == 0 || thickness == 0 {
             return;
         }
@@ -111,11 +91,23 @@ impl Canvas {
         }
     }
 
-    pub fn draw_logo(&mut self, x: usize, y: usize, scale: usize) {
+    pub fn draw_text_centered(&mut self, y: usize, text: &str, scale: usize, color: Rgba) {
+        let text_w = text.len() * GLYPH_WIDTH * scale;
+        let x = self.width.saturating_sub(text_w) / 2;
+        self.draw_text(x, y, text, scale, color);
+    }
+
+    pub fn draw_logo(&mut self, x: usize, y: usize, scale: usize, theme: &Theme) {
         for (row_idx, row) in LOGO_GRID.iter().enumerate() {
             for (col_idx, &token) in row.as_bytes().iter().enumerate() {
-                if let Some(color) = logo::logo_color(token) {
-                    self.fill_rect(x + col_idx * scale, y + row_idx * scale, scale, scale, color);
+                if let Some(color) = theme.logo_color(token) {
+                    self.fill_rect(
+                        x + col_idx * scale,
+                        y + row_idx * scale,
+                        scale,
+                        scale,
+                        color,
+                    );
                 }
             }
         }
@@ -157,7 +149,7 @@ pub fn render_menu(menu: &BootMenu, width: usize, height: usize, theme: &Theme) 
     let logo_scale = if width >= 1600 { 5 } else { 3 };
     let logo_x = margin;
     let logo_y = margin;
-    canvas.draw_logo(logo_x, logo_y, logo_scale);
+    canvas.draw_logo(logo_x, logo_y, logo_scale, theme);
 
     let title_x = logo_x + LOGO_WIDTH * logo_scale + 28;
     let title_scale = if width >= 1600 { 4 } else { 3 };
@@ -192,9 +184,7 @@ pub fn render_menu(menu: &BootMenu, width: usize, height: usize, theme: &Theme) 
     let detail_scale = if width >= 1600 { 2 } else { 1 };
 
     let footer_h = 56;
-    let max_rows = height
-        .saturating_sub(list_top + footer_h + margin)
-        / (row_h + row_gap);
+    let max_rows = height.saturating_sub(list_top + footer_h + margin) / (row_h + row_gap);
     let visible_count = max_rows.max(1);
 
     let scroll_start = if menu.selected >= visible_count {
@@ -223,7 +213,11 @@ pub fn render_menu(menu: &BootMenu, width: usize, height: usize, theme: &Theme) 
         let y = list_top + slot * (row_h + row_gap);
         let is_selected = idx == menu.selected;
 
-        let fill = if is_selected { theme.selected_bg } else { theme.panel };
+        let fill = if is_selected {
+            theme.selected_bg
+        } else {
+            theme.panel
+        };
         let border = if is_selected {
             theme.selected_border
         } else {
@@ -231,7 +225,14 @@ pub fn render_menu(menu: &BootMenu, width: usize, height: usize, theme: &Theme) 
         };
 
         canvas.fill_rect(margin, y, list_w, row_h, fill);
-        canvas.stroke_rect(margin, y, list_w, row_h, if is_selected { 3 } else { 1 }, border);
+        canvas.stroke_rect(
+            margin,
+            y,
+            list_w,
+            row_h,
+            if is_selected { 3 } else { 1 },
+            border,
+        );
 
         // Text + glyph cursor indicator so selection never relies on color alone.
         let cursor = if is_selected { ">" } else { " " };
@@ -249,7 +250,11 @@ pub fn render_menu(menu: &BootMenu, width: usize, height: usize, theme: &Theme) 
             badge_y + 6,
             &entry.badge,
             detail_scale,
-            if is_selected { theme.accent } else { theme.badge_text },
+            if is_selected {
+                theme.accent
+            } else {
+                theme.badge_text
+            },
         );
 
         let text_x = badge_x + badge_w + 20;
@@ -259,7 +264,11 @@ pub fn render_menu(menu: &BootMenu, width: usize, height: usize, theme: &Theme) 
             y + 14 + GLYPH_HEIGHT * label_scale + 10,
             &entry.detail,
             detail_scale,
-            theme.muted,
+            if is_selected {
+                theme.badge_text
+            } else {
+                theme.muted
+            },
         );
     }
 
@@ -275,6 +284,99 @@ pub fn render_menu(menu: &BootMenu, width: usize, height: usize, theme: &Theme) 
     );
 
     canvas
+}
+
+/// Render a centered themed handoff splash (8-bit smiley face monitor + `OMABOOT` + status line)
+/// shown seamlessly across `switch_root` into `systemd`/Plymouth and on reboot/poweroff.
+pub fn render_splash(status_line: &str, width: usize, height: usize, theme: &Theme) -> Canvas {
+    let mut canvas = Canvas::new(width, height, theme.bg);
+
+    let logo_scale = if width >= 1600 { 8 } else { 6 };
+    let title_scale = if width >= 1600 { 4 } else { 3 };
+    let status_scale = 2;
+
+    let logo_w = LOGO_WIDTH * logo_scale;
+    let logo_h = LOGO_HEIGHT * logo_scale;
+    let title_h = GLYPH_HEIGHT * title_scale;
+    let status_h = GLYPH_HEIGHT * status_scale;
+    let total_h = logo_h + 28 + title_h + 20 + status_h;
+
+    let top_y = height.saturating_sub(total_h) / 2;
+    let logo_x = width.saturating_sub(logo_w) / 2;
+    canvas.draw_logo(logo_x, top_y, logo_scale, theme);
+
+    let title_y = top_y + logo_h + 28;
+    canvas.draw_text_centered(title_y, "OMABOOT", title_scale, theme.accent);
+
+    let status_y = title_y + title_h + 20;
+    canvas.draw_text_centered(status_y, status_line, status_scale, theme.muted);
+
+    canvas
+}
+
+/// Render a compact centered Plymouth sprite card (`480x320`) matching `render_splash` so Plymouth
+/// paints the identical 8-bit smiley face monitor and theme colors during `systemd` boot/shutdown.
+pub fn render_plymouth_card(status_line: &str, theme: &Theme) -> Canvas {
+    let width = 512usize;
+    let height = 320usize;
+    let mut canvas = Canvas::new(width, height, theme.bg);
+
+    let logo_scale = 8;
+    let title_scale = 4;
+    let status_scale = 2;
+
+    let logo_w = LOGO_WIDTH * logo_scale;
+    let logo_h = LOGO_HEIGHT * logo_scale;
+    let title_h = GLYPH_HEIGHT * title_scale;
+    let status_h = GLYPH_HEIGHT * status_scale;
+    let total_h = logo_h + 28 + title_h + 20 + status_h;
+
+    let top_y = height.saturating_sub(total_h) / 2;
+    let logo_x = width.saturating_sub(logo_w) / 2;
+    canvas.draw_logo(logo_x, top_y, logo_scale, theme);
+
+    let title_y = top_y + logo_h + 28;
+    canvas.draw_text_centered(title_y, "OMABOOT", title_scale, theme.accent);
+
+    let status_y = title_y + title_h + 20;
+    canvas.draw_text_centered(status_y, status_line, status_scale, theme.muted);
+
+    canvas
+}
+
+/// Generate a complete set of theme-matched Plymouth PNG assets (both landscape and 90-degree CCW
+/// pre-rotated variants for portrait handheld panels) into `out_dir`.
+pub fn render_plymouth_dir(out_dir: &Path, theme: &Theme) -> io::Result<()> {
+    fs::create_dir_all(out_dir)?;
+
+    let bg = Canvas::new(8, 8, theme.bg);
+    write_png(&bg, &out_dir.join("bg.png"))?;
+
+    let bar_bg = Canvas::new(8, 8, theme.panel_border);
+    write_png(&bar_bg, &out_dir.join("bar-bg.png"))?;
+
+    let bar_fill = Canvas::new(8, 8, theme.accent);
+    write_png(&bar_fill, &out_dir.join("bar-fill.png"))?;
+
+    for (stem, label) in [
+        ("boot", "Starting system..."),
+        ("reboot", "Restarting..."),
+        ("shutdown", "Shutting down..."),
+    ] {
+        let card = render_plymouth_card(label, theme);
+        write_png(&card, &out_dir.join(format!("{stem}.png")))?;
+        let rot = rotate_ccw_90(&card);
+        write_png(&rot, &out_dir.join(format!("{stem}-rot90.png")))?;
+    }
+
+    fs::write(
+        out_dir.join("theme.txt"),
+        format!(
+            "name={}\nbg=#{:02x}{:02x}{:02x}\naccent=#{:02x}{:02x}{:02x}\n",
+            theme.name, theme.bg.r, theme.bg.g, theme.bg.b, theme.accent.r, theme.accent.g, theme.accent.b
+        ),
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -307,5 +409,30 @@ mod tests {
         std::fs::remove_file(&out).unwrap();
         assert!(bytes.starts_with(b"P6\n1280 720\n255\n"));
         assert_eq!(bytes.len(), "P6\n1280 720\n255\n".len() + 1280 * 720 * 3);
+    }
+
+    #[test]
+    fn renders_plymouth_asset_bundle() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("omaboot-plymouth-{nonce}"));
+        render_plymouth_dir(&dir, &Theme::default()).unwrap();
+        for name in [
+            "bg.png",
+            "bar-bg.png",
+            "bar-fill.png",
+            "boot.png",
+            "boot-rot90.png",
+            "reboot.png",
+            "reboot-rot90.png",
+            "shutdown.png",
+            "shutdown-rot90.png",
+            "theme.txt",
+        ] {
+            assert!(dir.join(name).is_file(), "missing generated asset {name}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

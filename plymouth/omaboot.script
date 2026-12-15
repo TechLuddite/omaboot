@@ -1,0 +1,127 @@
+# Omaboot Plymouth Theme Script
+# Renders the theme-matched 8-bit smiley face monitor card produced by
+# `omaboot --render-plymouth-dir /var/lib/omaboot-plymouth`, automatically
+# picking pre-rotated 90-degree CCW sprites on portrait handheld panels.
+
+global.mode = Plymouth.GetMode();
+global.stem = "boot";
+if (global.mode == "shutdown") {
+  global.stem = "shutdown";
+} else if (global.mode == "reboot") {
+  global.stem = "reboot";
+}
+
+bg.raw = Image("bg.png");
+bg.sprite = Sprite();
+bg.sprite.SetZ(-100);
+
+card.raw_land = Image(global.stem + ".png");
+card.raw_rot = Image(global.stem + "-rot90.png");
+card.sprite = Sprite();
+card.sprite.SetZ(10);
+
+bar_bg.raw = Image("bar-bg.png");
+bar_bg.sprite = Sprite();
+bar_bg.sprite.SetZ(20);
+
+bar_fill.raw = Image("bar-fill.png");
+bar_fill.sprite = Sprite();
+bar_fill.sprite.SetZ(30);
+
+global.layout_w = 0;
+global.layout_h = 0;
+global.is_portrait = 0;
+global.frame = 0;
+global.progress = 0.0;
+
+fun layout() {
+  w = Window.GetWidth();
+  h = Window.GetHeight();
+  global.layout_w = w;
+  global.layout_h = h;
+  global.is_portrait = (h > w);
+
+  if (bg.raw) {
+    bg.sprite.SetImage(bg.raw.Scale(w, h));
+    bg.sprite.SetPosition(0, 0, -100);
+  }
+
+  if (global.is_portrait && card.raw_rot) {
+    img = card.raw_rot;
+  } else {
+    img = card.raw_land;
+  }
+
+  if (img) {
+    card.sprite.SetImage(img);
+    cx = Math.Int((w - img.GetWidth()) / 2);
+    cy = Math.Int((h - img.GetHeight()) / 2);
+    card.sprite.SetPosition(cx, cy, 10);
+  }
+
+  update_bar(global.progress);
+}
+
+fun update_bar(p) {
+  if (p < 0.05) p = 0.05;
+  if (p > 1.0) p = 1.0;
+
+  w = global.layout_w;
+  h = global.layout_h;
+  bar_len = 280;
+  bar_thick = 6;
+  fill_len = Math.Int(bar_len * p);
+  if (fill_len < 8) fill_len = 8;
+
+  if (global.is_portrait) {
+    # Deg90 landscape bottom sits along physical +X side, centered vertically.
+    bx = Math.Int(w / 2) + 185;
+    by = Math.Int((h - bar_len) / 2);
+    if (bar_bg.raw) {
+      bar_bg.sprite.SetImage(bar_bg.raw.Scale(bar_thick, bar_len));
+      bar_bg.sprite.SetPosition(bx, by, 20);
+    }
+    if (bar_fill.raw) {
+      # Deg90 left-to-right runs from physical bottom (high Y) toward top (low Y).
+      fy = by + bar_len - fill_len;
+      bar_fill.sprite.SetImage(bar_fill.raw.Scale(bar_thick, fill_len));
+      bar_fill.sprite.SetPosition(bx, fy, 30);
+    }
+  } else {
+    bx = Math.Int((w - bar_len) / 2);
+    by = Math.Int(h / 2) + 185;
+    if (bar_bg.raw) {
+      bar_bg.sprite.SetImage(bar_bg.raw.Scale(bar_len, bar_thick));
+      bar_bg.sprite.SetPosition(bx, by, 20);
+    }
+    if (bar_fill.raw) {
+      bar_fill.sprite.SetImage(bar_fill.raw.Scale(fill_len, bar_thick));
+      bar_fill.sprite.SetPosition(bx, by, 30);
+    }
+  }
+}
+
+fun refresh_callback() {
+  if (Window.GetWidth() != global.layout_w || Window.GetHeight() != global.layout_h) {
+    layout();
+  }
+  global.frame++;
+  t = global.frame / 180.0;
+  if (t > 0.92) t = 0.92;
+  eased = 1 - ((1 - t) * (1 - t));
+  if (eased > global.progress) {
+    global.progress = eased;
+    update_bar(global.progress);
+  }
+}
+
+fun progress_callback(duration, progress) {
+  if (progress > global.progress) {
+    global.progress = progress;
+    update_bar(global.progress);
+  }
+}
+
+layout();
+Plymouth.SetRefreshFunction(refresh_callback);
+Plymouth.SetBootProgressFunction(progress_callback);

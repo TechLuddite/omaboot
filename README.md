@@ -22,7 +22,8 @@
 - **Btrfs Snapper snapshot selection with writable RAM overlay**: Discovers `@/.snapshots/*/info.xml` entries, sorts newest-first, loads `overlay.ko` via `finit_module` when needed, and boots read-only snapshots with a writable `tmpfs` upper layer via `switch_root` without modifying the snapshot on disk.
 - **Multi-kernel `kexec` support**: Discovers Boot Loader Specification (`/boot/loader/entries/*.conf`) entries and standalone ESP kernel images (`/boot/KERNEL*`) for `kexec_file_load` handoff.
 - **Built-in USB RAM recovery**: Launches a USB gadget SSH recovery shell (`192.168.77.2`) straight from the boot menu.
-- **Zero external runtime dependencies**: Pure Rust `std` core binary with compiled-in 8x8 bitmap font and original 8-bit smiley face monitor pixel-art sprite.
+- **Auto-theming and unified Plymouth splash**: Reads the active desktop `colors.toml` (`@home/*/.local/state/omarchy/current/theme/colors.toml` or `/boot/omaboot-theme.toml`) directly at boot to recolor both the UI and the 8-bit smiley face monitor, paints a matching handoff splash across `switch_root`, and ships a matching Plymouth theme + `theme-set.d` hook (`plymouth/`) for continuous boot and shutdown styling.
+- **Zero external runtime dependencies**: Pure Rust `std` core binary with compiled-in 8x8 bitmap font, PNG writer, and original 8-bit smiley face monitor pixel-art sprite.
 
 ## Quick start (desktop)
 

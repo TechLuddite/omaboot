@@ -2,7 +2,7 @@ use omaboot::bls::{discover_bls_entries, discover_esp_kernel_images, BlsEntry};
 use omaboot::boot::build_plan;
 use omaboot::logo;
 use omaboot::menu::BootMenu;
-use omaboot::render::{render_menu, Theme};
+use omaboot::render::{render_menu, render_plymouth_dir, Theme};
 use omaboot::runtime;
 use omaboot::snapper::{discover_snapshots, SnapshotEntry};
 use std::env;
@@ -16,7 +16,8 @@ fn print_usage() {
          \n\
          Usage:\n\
            omaboot --init\n\
-           omaboot --preview <out.ppm> [--width W] [--height H] [--scan-snapshots DIR] [--scan-boot DIR]\n\
+           omaboot --preview <out.ppm> [--width W] [--height H] [--colors-toml FILE] [--scan-snapshots DIR] [--scan-boot DIR]\n\
+           omaboot --render-plymouth-dir <dir> [--colors-toml FILE]\n\
            omaboot --emit-logo-svg <out.svg> [--scale N]\n\
            omaboot --dry-run [--scan-snapshots DIR] [--scan-boot DIR] [--select IDX]\n\
            omaboot --version\n",
@@ -46,6 +47,8 @@ fn main() {
     }
 
     let mut preview_path: Option<PathBuf> = None;
+    let mut plymouth_dir: Option<PathBuf> = None;
+    let mut colors_toml: Option<PathBuf> = None;
     let mut emit_svg_path: Option<PathBuf> = None;
     let mut dry_run = false;
     let mut width: usize = 1920;
@@ -61,6 +64,14 @@ fn main() {
             "--preview" => {
                 i += 1;
                 preview_path = args.get(i).map(PathBuf::from);
+            }
+            "--render-plymouth-dir" => {
+                i += 1;
+                plymouth_dir = args.get(i).map(PathBuf::from);
+            }
+            "--colors-toml" => {
+                i += 1;
+                colors_toml = args.get(i).map(PathBuf::from);
             }
             "--emit-logo-svg" => {
                 i += 1;
@@ -183,8 +194,35 @@ fn main() {
         menu.selected = select_idx;
     }
 
+    let theme = match colors_toml.as_deref() {
+        Some(path) => match Theme::load_from_file(path) {
+            Some(t) => t,
+            None => {
+                eprintln!(
+                    "Warning: could not parse {}; falling back to default theme",
+                    path.display()
+                );
+                Theme::default()
+            }
+        },
+        None => Theme::default(),
+    };
+
+    if let Some(dir) = plymouth_dir {
+        if let Err(err) = render_plymouth_dir(&dir, &theme) {
+            eprintln!("Failed to render Plymouth assets to {}: {err}", dir.display());
+            process::exit(1);
+        }
+        println!(
+            "Rendered Plymouth assets for theme '{}' to {}",
+            theme.name,
+            dir.display()
+        );
+        return;
+    }
+
     if let Some(out) = preview_path {
-        let canvas = render_menu(&menu, width, height, &Theme::default());
+        let canvas = render_menu(&menu, width, height, &theme);
         if let Err(err) = canvas.write_ppm(&out) {
             eprintln!("Failed to write preview {}: {err}", out.display());
             process::exit(1);
