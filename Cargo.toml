@@ -1,0 +1,22 @@
+[package]
+name = "omaboot"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Linux DRM/KMS and kexec boot manager for ARM64 handhelds and Btrfs Snapper systems"
+repository = "https://github.com/TechLuddite/omaboot"
+
+[lib]
+name = "omaboot"
+path = "src/lib.rs"
+
+[[bin]]
+name = "omaboot"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
