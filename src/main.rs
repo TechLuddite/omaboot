@@ -1,4 +1,4 @@
-use omaboot::bls::{discover_bls_entries, discover_esp_kernel_images};
+use omaboot::bls::{discover_bls_entries, discover_esp_kernel_images, BlsEntry};
 use omaboot::boot::build_plan;
 use omaboot::logo;
 use omaboot::menu::BootMenu;
@@ -147,22 +147,37 @@ fn main() {
         None => discover_snapshots(Path::new("/mnt/btrfs/@/.snapshots"), "/@/.snapshots"),
     };
 
-    let bls_entries = boot_dir
-        .as_deref()
-        .map(discover_bls_entries)
-        .unwrap_or_default();
+    let bls_entries = match boot_dir.as_deref() {
+        Some(dir) => discover_bls_entries(dir),
+        None if preview_path.is_some() => vec![BlsEntry {
+            id: "01-mainline".to_string(),
+            title: "Linux 7.4 Mainline".to_string(),
+            version: Some("7.4.0-handheld".to_string()),
+            linux: PathBuf::from("/boot/Image-7.4"),
+            initrd: Some(PathBuf::from("/boot/initramfs-7.4.img")),
+            devicetree: None,
+            options: "root=PARTLABEL=LINUX_ROOT rw rootflags=subvol=/@".to_string(),
+        }],
+        None => Vec::new(),
+    };
     let esp_images = boot_dir
         .as_deref()
         .map(discover_esp_kernel_images)
         .unwrap_or_default();
 
+    let root_label = if preview_path.is_some() && snapshots_dir.is_none() {
+        "PARTLABEL=LINUX_ROOT"
+    } else {
+        "PARTLABEL=OMARCHY_ROOT"
+    };
+
     let mut menu = BootMenu::build(
-        "PARTLABEL=OMARCHY_ROOT",
+        root_label,
         "/@",
         &snapshots,
         &bls_entries,
         &esp_images,
-        Some(5),
+        Some(3),
     );
     if select_idx < menu.entries.len() {
         menu.selected = select_idx;

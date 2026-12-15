@@ -32,17 +32,32 @@ pub fn build_plan(target: &BootTarget) -> ExecutionPlan {
             subvol,
             read_only,
         } => {
-            let mode = if *read_only { "ro" } else { "rw" };
-            let mount_opts = format!("{mode},noatime,compress=zstd:1,subvol={subvol}");
-            ExecutionPlan {
-                action: "switch_root".to_string(),
-                steps: vec![
-                    format!("mount -t btrfs -o {mount_opts} {root_spec} /newroot"),
-                    "mount --move /dev /newroot/dev".to_string(),
-                    "mount --move /proc /newroot/proc".to_string(),
-                    "mount --move /sys /newroot/sys".to_string(),
-                    "exec switch_root /newroot /sbin/init".to_string(),
-                ],
+            if *read_only {
+                ExecutionPlan {
+                    action: "switch_root_overlay".to_string(),
+                    steps: vec![
+                        "load overlay.ko if needed".to_string(),
+                        format!(
+                            "mount -t btrfs -o ro,noatime,subvol={subvol} {root_spec} /run/omaboot/snap-lower"
+                        ),
+                        "mount -t tmpfs -o mode=0755 tmpfs /run/omaboot/snap-rw".to_string(),
+                        "mount -t overlay overlay -o lowerdir=/run/omaboot/snap-lower,upperdir=/run/omaboot/snap-rw/upper,workdir=/run/omaboot/snap-rw/work /newroot".to_string(),
+                        "mount --move /dev /newroot/dev && /proc, /sys, /run".to_string(),
+                        "exec switch_root /newroot /sbin/init".to_string(),
+                    ],
+                }
+            } else {
+                let mount_opts = format!("rw,noatime,compress=zstd:1,subvol={subvol}");
+                ExecutionPlan {
+                    action: "switch_root".to_string(),
+                    steps: vec![
+                        format!("mount -t btrfs -o {mount_opts} {root_spec} /newroot"),
+                        "mount --move /dev /newroot/dev".to_string(),
+                        "mount --move /proc /newroot/proc".to_string(),
+                        "mount --move /sys /newroot/sys".to_string(),
+                        "exec switch_root /newroot /sbin/init".to_string(),
+                    ],
+                }
             }
         }
         BootTarget::KexecBls(bls) => {
@@ -99,14 +114,18 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
-    fn switch_root_snapshot_mounts_read_only() {
+    fn switch_root_snapshot_mounts_overlay_over_read_only() {
         let plan = build_plan(&BootTarget::SwitchRootSubvol {
             root_spec: "PARTLABEL=OMARCHY_ROOT".to_string(),
             subvol: "/@/.snapshots/3/snapshot".to_string(),
             read_only: true,
         });
-        assert_eq!(plan.action, "switch_root");
-        assert!(plan.steps[0].contains("ro,noatime,compress=zstd:1,subvol=/@/.snapshots/3/snapshot"));
+        assert_eq!(plan.action, "switch_root_overlay");
+        assert!(plan
+            .steps
+            .iter()
+            .any(|s| s.contains("ro,noatime,subvol=/@/.snapshots/3/snapshot")));
+        assert!(plan.steps.iter().any(|s| s.contains("mount -t overlay")));
     }
 
     #[test]

@@ -10,6 +10,7 @@ use std::path::Path;
 use std::ptr;
 
 pub const MS_RDONLY: c_ulong = 1;
+pub const MS_NOATIME: c_ulong = 1024;
 pub const MS_MOVE: c_ulong = 8192;
 pub const MNT_DETACH: c_int = 2;
 
@@ -323,6 +324,35 @@ pub fn linux_kexec_file_load(
         Ok(())
     } else {
         Err(io::Error::last_os_error())
+    }
+}
+
+/// Load an uncompressed Linux kernel module (`.ko`) from an open file descriptor via `finit_module`.
+pub fn linux_finit_module(fd: RawFd) -> io::Result<()> {
+    #[cfg(target_arch = "aarch64")]
+    const SYS_FINIT_MODULE: c_long = 273;
+    #[cfg(target_arch = "x86_64")]
+    const SYS_FINIT_MODULE: c_long = 313;
+
+    let empty = CString::new("").unwrap();
+    let rc = unsafe {
+        syscall(
+            SYS_FINIT_MODULE,
+            fd as c_long,
+            empty.as_ptr() as c_long,
+            0 as c_long,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(17) {
+            // EEXIST: module is already loaded.
+            Ok(())
+        } else {
+            Err(err)
+        }
     }
 }
 
