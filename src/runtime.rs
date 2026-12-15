@@ -5,8 +5,9 @@ use crate::bootimg;
 use crate::evdev::InputMux;
 use crate::fbdev::{Framebuffer, Rotation};
 use crate::menu::{BootMenu, BootTarget};
-use crate::render::{render_menu, Theme};
+use crate::render::{render_menu, render_splash, Theme};
 use crate::snapper::discover_snapshots;
+use crate::theme::discover_theme;
 use crate::sys::{
     self, LINUX_REBOOT_CMD_KEXEC, LINUX_REBOOT_CMD_POWER_OFF, LINUX_REBOOT_CMD_RESTART,
     MNT_DETACH, MS_MOVE, MS_NOATIME, MS_RDONLY,
@@ -233,13 +234,15 @@ pub fn run_initramfs() -> ! {
         root_dev, boot_dev
     ));
 
-    // Probe Btrfs top-level read-only for Snapper snapshots.
+    // Probe Btrfs top-level read-only for Snapper snapshots and active user theme.
     let mut snapshots = Vec::new();
+    let mut btrfs_mounted = false;
     if let Some(ref dev) = root_dev {
         let _ = fs::create_dir_all(PROBE_BTRFS_DIR);
         if sys::linux_mount(dev, PROBE_BTRFS_DIR, Some("btrfs"), MS_RDONLY, Some("subvolid=5"))
             .is_ok()
         {
+            btrfs_mounted = true;
             let snaps_dir = Path::new(PROBE_BTRFS_DIR).join("@/.snapshots");
             snapshots = discover_snapshots(&snaps_dir, "/@/.snapshots");
             log_console(&format!("found {} Snapper snapshot(s)", snapshots.len()));
@@ -249,9 +252,11 @@ pub fn run_initramfs() -> ! {
     // Probe ESP read-only for BLS entries and standalone KERNEL* images.
     let mut bls_entries = Vec::new();
     let mut esp_images = Vec::new();
+    let mut boot_mounted = false;
     if let Some(ref dev) = boot_dev {
         let _ = fs::create_dir_all(PROBE_BOOT_DIR);
         if sys::linux_mount(dev, PROBE_BOOT_DIR, Some("vfat"), MS_RDONLY, None).is_ok() {
+            boot_mounted = true;
             bls_entries = discover_bls_entries(Path::new(PROBE_BOOT_DIR));
             esp_images = discover_esp_kernel_images(Path::new(PROBE_BOOT_DIR));
             log_console(&format!(
@@ -261,6 +266,25 @@ pub fn run_initramfs() -> ! {
             ));
         }
     }
+
+    let theme = match discover_theme(
+        btrfs_mounted.then_some(Path::new(PROBE_BTRFS_DIR)),
+        boot_mounted.then_some(Path::new(PROBE_BOOT_DIR)),
+    ) {
+        Some((loaded, path)) => {
+            log_console(&format!(
+                "loaded theme {:?} (light={}) from {}",
+                loaded.name,
+                loaded.is_light,
+                path.display()
+            ));
+            loaded
+        }
+        None => {
+            log_console("no user theme found; using default palette");
+            Theme::default()
+        }
+    };
 
     let root_spec = root_dev
         .clone()
@@ -313,7 +337,6 @@ pub fn run_initramfs() -> ! {
         }
     };
 
-    let theme = Theme::default();
     let mux = InputMux::open(cfg.console_input);
     log_console(&format!(
         "input mux opened {} evdev device(s): {:?}",
@@ -358,6 +381,28 @@ pub fn run_initramfs() -> ! {
             }
         }
     };
+
+    // Paint a clean centered themed splash right before handing off so the transition across
+    // `switch_root` into Plymouth / Hyprland stays visually continuous.
+    if let Some(ref mut f) = fb {
+        let splash_msg = match &chosen {
+            BootTarget::SwitchRootSubvol { subvol, read_only, .. } => {
+                if *read_only {
+                    format!("Starting snapshot {subvol}...")
+                } else {
+                    "Starting system...".to_string()
+                }
+            }
+            BootTarget::KexecBls(bls) => format!("Loading {}...", bls.title),
+            BootTarget::KexecBootImage { name, .. } => format!("Loading {name}..."),
+            BootTarget::UsbRecovery { .. } => "Starting USB recovery...".to_string(),
+            BootTarget::Reboot => "Restarting...".to_string(),
+            BootTarget::Poweroff => "Shutting down...".to_string(),
+        };
+        let (lw, lh) = f.logical_size();
+        let splash = render_splash(&splash_msg, lw, lh, &theme);
+        let _ = f.present(&splash);
+    }
 
     drop(mux);
     drop(fb);

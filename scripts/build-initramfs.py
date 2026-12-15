@@ -124,6 +124,7 @@ def build_overlay(
     out_path: pathlib.Path,
     extra_cmdline: str,
     overlay_module: pathlib.Path | None,
+    quiet_boot: bool,
 ) -> None:
     raw_img = base_bootimg.read_bytes()
     kernel, ramdisk_gz, cmdline, name, os_ver, saddr = parse_boot_img_v0(raw_img)
@@ -150,7 +151,22 @@ def build_overlay(
         ramdisk_out = root.parent / "ramdisk.cpio.gz"
         new_ramdisk = pack_cpio_gz(root, ramdisk_out)
 
-    final_cmdline = f"{cmdline} {extra_cmdline}".strip() if extra_cmdline else cmdline
+    tokens = cmdline.split()
+    if quiet_boot:
+        tokens = [t for t in tokens if not t.startswith("loglevel=") and t != "quiet"]
+        tokens.extend(
+            [
+                "quiet",
+                "loglevel=0",
+                "logo.nologo",
+                "vt.global_cursor_default=0",
+                "rd.udev.log_level=3",
+                "splash",
+            ]
+        )
+    if extra_cmdline:
+        tokens.extend(extra_cmdline.split())
+    final_cmdline = " ".join(tokens)
     new_boot = bootimg_lib.build_boot_image(
         kernel,
         new_ramdisk,
@@ -170,6 +186,7 @@ def main() -> int:
     parser.add_argument("--binary", required=True, type=pathlib.Path, help="Static omaboot ELF binary")
     parser.add_argument("--overlay-bootimg", type=pathlib.Path, help="Existing Portal Android boot.img v0")
     parser.add_argument("--overlay-module", type=pathlib.Path, help="Optional overlay.ko or overlay.ko.zst for read-only snapshot boot")
+    parser.add_argument("--quiet-boot", action="store_true", help="Suppress Tux logo and kernel console lines (quiet loglevel=0 logo.nologo splash)")
     parser.add_argument("--extra-cmdline", default="", help="Extra kernel cmdline parameters")
     parser.add_argument("--output", required=True, type=pathlib.Path, help="Output file path")
     args = parser.parse_args()
@@ -179,7 +196,7 @@ def main() -> int:
         return 1
 
     if args.overlay_bootimg:
-        build_overlay(args.binary, args.overlay_bootimg, args.output, args.extra_cmdline, args.overlay_module)
+        build_overlay(args.binary, args.overlay_bootimg, args.output, args.extra_cmdline, args.overlay_module, args.quiet_boot)
     else:
         build_standalone(args.binary, args.output, args.overlay_module)
     return 0
