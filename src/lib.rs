@@ -1,8 +1,13 @@
 pub mod bls;
 pub mod boot;
+pub mod bootimg;
+pub mod evdev;
+pub mod fbdev;
 pub mod font;
 pub mod input;
 pub mod logo;
 pub mod menu;
 pub mod render;
+pub mod runtime;
 pub mod snapper;
+pub mod sys;

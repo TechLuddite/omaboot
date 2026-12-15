@@ -26,8 +26,22 @@ cargo run -- --preview preview.ppm --width 1920 --height 1080
 # Inspect a dry-run boot plan against local fixture directories
 cargo run -- --dry-run --scan-snapshots /path/to/snapshots --scan-boot /path/to/boot
 
-# Regenerate the 8-bit smiley face monitor SVG logo from src/logo.rs
-cargo run -- --emit-logo-svg assets/omaboot-logo.svg --scale 8
+# Cross-compile static musl binaries (uses Rust built-in rust-lld, no C cross-compiler)
+cargo build --release --target x86_64-unknown-linux-musl
+cargo build --release --target aarch64-unknown-linux-musl
+
+# Run end-to-end headless QEMU PID 1 test (real Linux kernel + GPT/Btrfs Snapper + fb0 + switch_root)
+cargo build --release --target x86_64-unknown-linux-musl --example qemu_test_init
+python3 scripts/test-qemu.py \
+  --omaboot-bin target/x86_64-unknown-linux-musl/release/omaboot \
+  --test-init-bin target/x86_64-unknown-linux-musl/release/examples/qemu_test_init
+
+# Overlay Omaboot onto an existing Portal Android boot.img v0 for safe `fastboot boot` testing
+python3 scripts/build-initramfs.py \
+  --binary target/aarch64-unknown-linux-musl/release/omaboot \
+  --overlay-bootimg /path/to/KERNEL.img \
+  --extra-cmdline "omaboot.timeout=5 omaboot.rotate=90" \
+  --output omaboot-portal.img
 ```
 
 ## Architecture

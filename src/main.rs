@@ -3,6 +3,7 @@ use omaboot::boot::build_plan;
 use omaboot::logo;
 use omaboot::menu::BootMenu;
 use omaboot::render::{render_menu, Theme};
+use omaboot::runtime;
 use omaboot::snapper::{discover_snapshots, SnapshotEntry};
 use std::env;
 use std::fs;
@@ -14,6 +15,7 @@ fn print_usage() {
         "omaboot {}: Linux DRM/KMS and kexec boot manager\n\
          \n\
          Usage:\n\
+           omaboot --init\n\
            omaboot --preview <out.ppm> [--width W] [--height H] [--scan-snapshots DIR] [--scan-boot DIR]\n\
            omaboot --emit-logo-svg <out.svg> [--scale N]\n\
            omaboot --dry-run [--scan-snapshots DIR] [--scan-boot DIR] [--select IDX]\n\
@@ -23,6 +25,11 @@ fn print_usage() {
 }
 
 fn main() {
+    // When invoked as PID 1 (initramfs /init), launch the live boot manager directly.
+    if process::id() == 1 {
+        runtime::run_initramfs();
+    }
+
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
         print_usage();
@@ -32,6 +39,10 @@ fn main() {
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("omaboot {}", env!("CARGO_PKG_VERSION"));
         return;
+    }
+
+    if args.iter().any(|a| a == "--init") {
+        runtime::run_initramfs();
     }
 
     let mut preview_path: Option<PathBuf> = None;
@@ -177,7 +188,10 @@ fn main() {
         println!("{}: {}", menu.title, menu.subtitle);
         for (idx, entry) in menu.entries.iter().enumerate() {
             let marker = if idx == menu.selected { ">" } else { " " };
-            println!("{marker} [{idx}] [{}] {} ({})", entry.badge, entry.label, entry.detail);
+            println!(
+                "{marker} [{idx}] [{}] {} ({})",
+                entry.badge, entry.label, entry.detail
+            );
         }
         if let Some(chosen) = menu.entries.get(menu.selected) {
             let plan = build_plan(&chosen.target);
@@ -189,8 +203,5 @@ fn main() {
         return;
     }
 
-    eprintln!(
-        "Interactive DRM/KMS + evdev PID 1 loop is guarded behind initramfs runtime.\n\
-         Use --preview <out.ppm> or --dry-run on a desktop host."
-    );
+    print_usage();
 }

@@ -1,0 +1,512 @@
+//! PID 1 / initramfs runtime: early mounts, block discovery, framebuffer UI loop, and handoff.
+
+use crate::bls::{discover_bls_entries, discover_esp_kernel_images};
+use crate::bootimg;
+use crate::evdev::InputMux;
+use crate::fbdev::{Framebuffer, Rotation};
+use crate::menu::{BootMenu, BootTarget};
+use crate::render::{render_menu, Theme};
+use crate::snapper::discover_snapshots;
+use crate::sys::{
+    self, LINUX_REBOOT_CMD_KEXEC, LINUX_REBOOT_CMD_POWER_OFF, LINUX_REBOOT_CMD_RESTART,
+    MNT_DETACH, MS_MOVE, MS_RDONLY,
+};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::fd::AsRawFd;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+const PROBE_BTRFS_DIR: &str = "/run/omaboot/btrfs";
+const PROBE_BOOT_DIR: &str = "/run/omaboot/boot";
+const STAGE_KEXEC_DIR: &str = "/run/omaboot/stage";
+const NEWROOT_DIR: &str = "/newroot";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeConfig {
+    pub root_partname: String,
+    pub boot_partname: String,
+    pub default_subvol: String,
+    pub timeout_secs: u32,
+    pub rotate: Option<Rotation>,
+    pub force_recovery: bool,
+    pub rootflags_override: Option<String>,
+    pub init_binary: String,
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            root_partname: "OMARCHY_ROOT".to_string(),
+            boot_partname: "OMARCHY_BOOT".to_string(),
+            default_subvol: "/@".to_string(),
+            timeout_secs: 5,
+            rotate: None,
+            force_recovery: false,
+            rootflags_override: None,
+            init_binary: "/sbin/init".to_string(),
+        }
+    }
+}
+
+/// Parse `omaboot.*` and `rootflags=` tokens from `/proc/cmdline`.
+pub fn parse_cmdline(cmdline: &str) -> RuntimeConfig {
+    let mut cfg = RuntimeConfig::default();
+    for token in cmdline.split_whitespace() {
+        if let Some(val) = token.strip_prefix("omaboot.root=") {
+            if !val.is_empty() {
+                cfg.root_partname = val.to_string();
+            }
+        } else if let Some(val) = token.strip_prefix("omaboot.boot=") {
+            if !val.is_empty() {
+                cfg.boot_partname = val.to_string();
+            }
+        } else if let Some(val) = token.strip_prefix("omaboot.subvol=") {
+            if !val.is_empty() {
+                cfg.default_subvol = val.to_string();
+            }
+        } else if let Some(val) = token.strip_prefix("omaboot.timeout=") {
+            if let Ok(secs) = val.parse::<u32>() {
+                cfg.timeout_secs = secs;
+            }
+        } else if let Some(val) = token.strip_prefix("omaboot.rotate=") {
+            if let Ok(deg) = val.parse::<u32>() {
+                cfg.rotate = Rotation::from_degrees(deg);
+            }
+        } else if token == "omaboot.recovery=1" || token == "omaboot.recovery" {
+            cfg.force_recovery = true;
+        } else if let Some(val) = token.strip_prefix("omaboot.init=") {
+            if !val.is_empty() {
+                cfg.init_binary = val.to_string();
+            }
+        } else if let Some(val) = token.strip_prefix("rootflags=") {
+            if !val.is_empty() {
+                cfg.rootflags_override = Some(val.to_string());
+            }
+        }
+    }
+    cfg
+}
+
+fn log_console(msg: &str) {
+    if let Ok(mut f) = OpenOptions::new().write(true).open("/dev/console") {
+        let _ = writeln!(f, "[omaboot] {msg}");
+    } else {
+        eprintln!("[omaboot] {msg}");
+    }
+}
+
+fn ensure_early_mounts() {
+    for (src, tgt, fs_type) in [
+        ("devtmpfs", "/dev", "devtmpfs"),
+        ("proc", "/proc", "proc"),
+        ("sysfs", "/sys", "sysfs"),
+        ("tmpfs", "/run", "tmpfs"),
+    ] {
+        let _ = fs::create_dir_all(tgt);
+        let _ = sys::linux_mount(src, tgt, Some(fs_type), 0, None);
+    }
+    let _ = fs::create_dir_all(NEWROOT_DIR);
+}
+
+/// Find a `/dev/<DEVNAME>` block device matching `PARTNAME=<target>` under `/sys/class/block`.
+pub fn find_block_by_partname(sys_block_dir: &Path, partname: &str) -> Option<String> {
+    if partname.starts_with("/dev/") && Path::new(partname).exists() {
+        return Some(partname.to_string());
+    }
+    let entries = fs::read_dir(sys_block_dir).ok()?;
+    for entry in entries.flatten() {
+        let uevent_path = entry.path().join("uevent");
+        let Ok(content) = fs::read_to_string(&uevent_path) else {
+            continue;
+        };
+        let mut devname: Option<&str> = None;
+        let mut found_part: Option<&str> = None;
+        for line in content.lines() {
+            if let Some(v) = line.strip_prefix("DEVNAME=") {
+                devname = Some(v.trim());
+            } else if let Some(v) = line.strip_prefix("PARTNAME=") {
+                found_part = Some(v.trim());
+            }
+        }
+        if found_part == Some(partname) {
+            if let Some(dev) = devname {
+                return Some(format!("/dev/{dev}"));
+            }
+        }
+    }
+    None
+}
+
+fn wait_for_partname(partname: &str, max_wait: Duration) -> Option<String> {
+    let start = Instant::now();
+    loop {
+        if let Some(dev) = find_block_by_partname(Path::new("/sys/class/block"), partname) {
+            return Some(dev);
+        }
+        if start.elapsed() >= max_wait {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn unmount_probes() {
+    let _ = sys::linux_umount(PROBE_BTRFS_DIR, MNT_DETACH);
+    let _ = sys::linux_umount(PROBE_BOOT_DIR, MNT_DETACH);
+}
+
+fn render_console_menu(menu: &BootMenu) {
+    let mut lines = String::new();
+    lines.push_str(&format!("\n=== {} ({}) ===\n", menu.title, menu.subtitle));
+    match menu.countdown_secs {
+        Some(s) => lines.push_str(&format!("Auto-boot in {s}s (j/k or arrows, Enter to boot)\n")),
+        None => lines.push_str("Countdown paused (j/k or arrows, Enter to boot)\n"),
+    }
+    for (idx, entry) in menu.entries.iter().enumerate() {
+        let mark = if idx == menu.selected { ">" } else { " " };
+        lines.push_str(&format!(
+            "{mark} [{idx}] [{}] {} ({})\n",
+            entry.badge, entry.label, entry.detail
+        ));
+    }
+    log_console(&lines);
+}
+
+/// Entrypoint for real PID 1 / initramfs execution (`omaboot --init` or invoked as `/init`).
+pub fn run_initramfs() -> ! {
+    ensure_early_mounts();
+    log_console(&format!("Omaboot {} starting", env!("CARGO_PKG_VERSION")));
+
+    let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    let cfg = parse_cmdline(&cmdline);
+
+    if cfg.force_recovery {
+        log_console("omaboot.recovery requested on cmdline");
+        exec_recovery_shell();
+    }
+
+    let root_dev = wait_for_partname(&cfg.root_partname, Duration::from_secs(15));
+    let boot_dev = find_block_by_partname(Path::new("/sys/class/block"), &cfg.boot_partname);
+
+    log_console(&format!(
+        "discovered root={:?} boot={:?}",
+        root_dev, boot_dev
+    ));
+
+    // Probe Btrfs top-level read-only for Snapper snapshots.
+    let mut snapshots = Vec::new();
+    if let Some(ref dev) = root_dev {
+        let _ = fs::create_dir_all(PROBE_BTRFS_DIR);
+        if sys::linux_mount(dev, PROBE_BTRFS_DIR, Some("btrfs"), MS_RDONLY, Some("subvolid=5"))
+            .is_ok()
+        {
+            let snaps_dir = Path::new(PROBE_BTRFS_DIR).join("@/.snapshots");
+            snapshots = discover_snapshots(&snaps_dir, "/@/.snapshots");
+            log_console(&format!("found {} Snapper snapshot(s)", snapshots.len()));
+        }
+    }
+
+    // Probe ESP read-only for BLS entries and standalone KERNEL* images.
+    let mut bls_entries = Vec::new();
+    let mut esp_images = Vec::new();
+    if let Some(ref dev) = boot_dev {
+        let _ = fs::create_dir_all(PROBE_BOOT_DIR);
+        if sys::linux_mount(dev, PROBE_BOOT_DIR, Some("vfat"), MS_RDONLY, None).is_ok() {
+            bls_entries = discover_bls_entries(Path::new(PROBE_BOOT_DIR));
+            esp_images = discover_esp_kernel_images(Path::new(PROBE_BOOT_DIR));
+            log_console(&format!(
+                "found {} BLS entr(y/ies) and {} ESP image(s)",
+                bls_entries.len(),
+                esp_images.len()
+            ));
+        }
+    }
+
+    let root_spec = root_dev
+        .clone()
+        .unwrap_or_else(|| format!("PARTLABEL={}", cfg.root_partname));
+    let countdown = if cfg.timeout_secs > 0 {
+        Some(cfg.timeout_secs)
+    } else {
+        None
+    };
+
+    let mut menu = BootMenu::build(
+        &root_spec,
+        &cfg.default_subvol,
+        &snapshots,
+        &bls_entries,
+        &esp_images,
+        countdown,
+    );
+
+    let mut fb = Framebuffer::open("/dev/fb0", cfg.rotate).ok();
+    if let Some(ref f) = fb {
+        let (lw, lh) = f.logical_size();
+        log_console(&format!(
+            "fb0 ready: phys={}x{} stride={} bpp={} rgb=({}/{},{}/{},{}/{}) logical={}x{} rot={:?}",
+            f.geom.phys_width,
+            f.geom.phys_height,
+            f.geom.stride_bytes,
+            f.geom.bytes_per_pixel * 8,
+            f.geom.red.offset,
+            f.geom.red.length,
+            f.geom.green.offset,
+            f.geom.green.length,
+            f.geom.blue.offset,
+            f.geom.blue.length,
+            lw,
+            lh,
+            f.rotation
+        ));
+    } else {
+        log_console("fb0 unavailable, using console output");
+    }
+
+    let theme = Theme::default();
+    let mux = InputMux::open(true);
+    log_console(&format!("input mux opened {} evdev device(s)", mux.device_count()));
+
+    let mut last_tick = Instant::now();
+    let mut dirty = true;
+    let mut first_frame_logged = false;
+
+    let chosen = loop {
+        if dirty {
+            if let Some(ref mut f) = fb {
+                let (lw, lh) = f.logical_size();
+                let canvas = render_menu(&menu, lw, lh, &theme);
+                let res = f.present(&canvas);
+                if !first_frame_logged {
+                    log_console(&format!("fb0 frame presented: {res:?}"));
+                    first_frame_logged = true;
+                }
+            }
+            render_console_menu(&menu);
+            dirty = false;
+        }
+
+        if let Some(input) = mux.poll_input(100) {
+            dirty = true;
+            if let Some(target) = menu.handle_input(input) {
+                break target;
+            }
+        }
+
+        if menu.countdown_secs.is_some() && last_tick.elapsed() >= Duration::from_secs(1) {
+            last_tick = Instant::now();
+            dirty = true;
+            if let Some(target) = menu.tick_second() {
+                break target;
+            }
+        }
+    };
+
+    drop(mux);
+    drop(fb);
+
+    execute_target(&chosen, &cfg, root_dev.as_deref());
+    log_console("boot target failed; falling back to recovery");
+    exec_recovery_shell();
+}
+
+fn execute_target(target: &BootTarget, cfg: &RuntimeConfig, root_dev: Option<&str>) {
+    match target {
+        BootTarget::SwitchRootSubvol {
+            root_spec,
+            subvol,
+            read_only,
+        } => {
+            unmount_probes();
+            let dev = root_dev.unwrap_or(root_spec.as_str());
+            if let Err(err) = mount_and_switch_root(dev, subvol, *read_only, cfg) {
+                log_console(&format!("switch_root failed: {err}"));
+            }
+        }
+        BootTarget::KexecBls(bls) => {
+            if let Err(err) = kexec_from_files(&bls.linux, bls.initrd.as_deref(), &bls.options) {
+                log_console(&format!("kexec BLS failed: {err}"));
+            }
+        }
+        BootTarget::KexecBootImage { name, path } => {
+            log_console(&format!("staging ESP boot.img {name} for kexec"));
+            match bootimg::extract_to_dir(path, Path::new(STAGE_KEXEC_DIR)) {
+                Ok((kernel, initrd, cmdline)) => {
+                    if let Err(err) = kexec_from_files(&kernel, initrd.as_deref(), &cmdline) {
+                        log_console(&format!("kexec boot.img failed: {err}"));
+                    }
+                }
+                Err(err) => log_console(&format!("failed to unpack {name}: {err}")),
+            }
+        }
+        BootTarget::UsbRecovery { .. } => {
+            unmount_probes();
+            exec_recovery_shell();
+        }
+        BootTarget::Reboot => {
+            unmount_probes();
+            log_console("rebooting system");
+            let _ = sys::linux_reboot(LINUX_REBOOT_CMD_RESTART);
+        }
+        BootTarget::Poweroff => {
+            unmount_probes();
+            log_console("powering off system");
+            let _ = sys::linux_reboot(LINUX_REBOOT_CMD_POWER_OFF);
+        }
+    }
+}
+
+fn mount_and_switch_root(
+    dev: &str,
+    subvol: &str,
+    read_only: bool,
+    cfg: &RuntimeConfig,
+) -> io::Result<()> {
+    let mut attempts: Vec<(&str, u64, String)> = Vec::new();
+    if let Some(ref rf) = cfg.rootflags_override {
+        attempts.push(("btrfs", 0, rf.clone()));
+    }
+    let flags = if read_only { MS_RDONLY } else { 0 };
+    attempts.push((
+        "btrfs",
+        flags,
+        format!("noatime,compress=zstd:1,subvol={subvol}"),
+    ));
+    attempts.push(("btrfs", flags, format!("subvol={subvol}")));
+    if subvol == cfg.default_subvol {
+        attempts.push(("btrfs", 0, String::new()));
+        attempts.push(("ext4", 0, String::new()));
+    }
+
+    let mut mounted = false;
+    for (fstype, mflags, opts) in &attempts {
+        let opt_ref = if opts.is_empty() {
+            None
+        } else {
+            Some(opts.as_str())
+        };
+        if sys::linux_mount(dev, NEWROOT_DIR, Some(fstype), *mflags as _, opt_ref).is_ok() {
+            let init_check = Path::new(NEWROOT_DIR).join(cfg.init_binary.trim_start_matches('/'));
+            if init_check.exists() {
+                mounted = true;
+                log_console(&format!(
+                    "mounted {dev} ({fstype}, opts={opts}) at {NEWROOT_DIR}"
+                ));
+                break;
+            }
+            let _ = sys::linux_umount(NEWROOT_DIR, MNT_DETACH);
+        }
+    }
+
+    if !mounted {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("unable to mount {dev} with {}", cfg.init_binary),
+        ));
+    }
+
+    for dir in ["dev", "proc", "sys", "run"] {
+        let src = format!("/{dir}");
+        let dst = format!("{NEWROOT_DIR}/{dir}");
+        let _ = fs::create_dir_all(&dst);
+        let _ = sys::linux_mount(&src, &dst, None, MS_MOVE, None);
+    }
+
+    // Prefer BusyBox switch_root when packaged in the initramfs, else use native Rust switch_root.
+    for candidate in ["/sbin/switch_root", "/usr/bin/switch_root", "/bin/switch_root"] {
+        if Path::new(candidate).exists() {
+            log_console(&format!("exec {candidate} {NEWROOT_DIR} {}", cfg.init_binary));
+            let err = sys::exec_program(candidate, &[NEWROOT_DIR, &cfg.init_binary]);
+            log_console(&format!("{candidate} exec failed: {err}"));
+        }
+    }
+
+    log_console(&format!("native switch_root -> {}", cfg.init_binary));
+    sys::native_switch_root(NEWROOT_DIR, &cfg.init_binary)
+}
+
+fn kexec_from_files(kernel_path: &Path, initrd_path: Option<&Path>, cmdline: &str) -> io::Result<()> {
+    let kernel_file = File::open(kernel_path)?;
+    let (initrd_file, flags) = match initrd_path {
+        Some(p) => (Some(File::open(p)?), 0u64),
+        None => (None, 2u64), // KEXEC_FILE_NO_INITRAMFS = 0x2
+    };
+    let initrd_fd = initrd_file.as_ref().map_or(-1, |f| f.as_raw_fd());
+
+    log_console(&format!(
+        "calling kexec_file_load kernel={} initrd={:?}",
+        kernel_path.display(),
+        initrd_path
+    ));
+    sys::linux_kexec_file_load(kernel_file.as_raw_fd(), initrd_fd, cmdline, flags as _)?;
+    unmount_probes();
+    sys::linux_reboot(LINUX_REBOOT_CMD_KEXEC)
+}
+
+fn exec_recovery_shell() -> ! {
+    for candidate in ["/bootstrap-init", "/bin/sh", "/usr/bin/sh"] {
+        if Path::new(candidate).exists() {
+            log_console(&format!("exec recovery {candidate}"));
+            let _ = sys::exec_program(candidate, &[]);
+        }
+    }
+    log_console("no recovery shell available; halting");
+    loop {
+        std::thread::sleep(Duration::from_secs(60));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn parses_kernel_cmdline_overrides() {
+        let cfg = parse_cmdline(
+            "rdinit=/init omaboot.root=CUSTOM_ROOT omaboot.boot=ESP omaboot.timeout=8 omaboot.rotate=270 omaboot.init=/bin/test-init rootflags=subvol=/@/.snapshots/2/snapshot",
+        );
+        assert_eq!(cfg.root_partname, "CUSTOM_ROOT");
+        assert_eq!(cfg.boot_partname, "ESP");
+        assert_eq!(cfg.timeout_secs, 8);
+        assert_eq!(cfg.rotate, Some(Rotation::Deg270));
+        assert_eq!(cfg.init_binary, "/bin/test-init");
+        assert_eq!(
+            cfg.rootflags_override.as_deref(),
+            Some("subvol=/@/.snapshots/2/snapshot")
+        );
+    }
+
+    #[test]
+    fn discovers_block_device_from_sysfs_uevent() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("omaboot-sysblock-{nonce}"));
+        fs::create_dir_all(dir.join("sda17")).unwrap();
+        fs::create_dir_all(dir.join("sda18")).unwrap();
+        fs::write(
+            dir.join("sda17/uevent"),
+            "MAJOR=8\nMINOR=17\nDEVNAME=sda17\nPARTNAME=OMARCHY_BOOT\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("sda18/uevent"),
+            "MAJOR=8\nMINOR=18\nDEVNAME=sda18\nPARTNAME=OMARCHY_ROOT\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            find_block_by_partname(&dir, "OMARCHY_ROOT").as_deref(),
+            Some("/dev/sda18")
+        );
+        assert_eq!(
+            find_block_by_partname(&dir, "OMARCHY_BOOT").as_deref(),
+            Some("/dev/sda17")
+        );
+        assert_eq!(find_block_by_partname(&dir, "MISSING"), None);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
