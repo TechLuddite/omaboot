@@ -138,6 +138,17 @@ pub fn find_block_by_partname(sys_block_dir: &Path, partname: &str) -> Option<St
     None
 }
 
+fn wait_for_path(path: &str, max_wait: Duration) -> bool {
+    let start = Instant::now();
+    while !Path::new(path).exists() {
+        if start.elapsed() >= max_wait {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
+
 fn wait_for_partname(partname: &str, max_wait: Duration) -> Option<String> {
     let start = Instant::now();
     loop {
@@ -241,6 +252,8 @@ pub fn run_initramfs() -> ! {
         countdown,
     );
 
+    // Wait briefly for DRM fbdev (`msmdrmfb` on SM8550 probes ~400 ms after UFS `sda18`).
+    let _ = wait_for_path("/dev/fb0", Duration::from_secs(3));
     let mut fb = Framebuffer::open("/dev/fb0", cfg.rotate).ok();
     if let Some(ref f) = fb {
         let (lw, lh) = f.logical_size();
