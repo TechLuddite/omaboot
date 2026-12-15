@@ -6,10 +6,20 @@
 
 **Omaboot** is an independent, MIT-licensed Linux boot manager written in Rust for ARM64 handhelds and Btrfs Snapper systems. It runs inside a Linux initramfs (Architecture A), renders a framebuffer/DRM boot menu navigable by gamepad, volume buttons, touchscreen, or keyboard, and boots your target system via fast `switch_root` or `kexec_file_load`.
 
+## Screenshots
+
+### 1080p Boot Menu (`--preview`)
+
+![Omaboot 1920x1080 boot menu showing the 8-bit smiley face monitor logo, Btrfs Snapper snapshots, BLS kexec entry, USB recovery, and gamepad/hardware key legend](assets/screenshot-menu-1080p.png)
+
+### Live Linux PID 1 Framebuffer (Headless QEMU `/dev/fb0`)
+
+![Omaboot running as Linux PID 1 in QEMU on real /dev/fb0 discovering Btrfs Snapper snapshots from a GPT disk image](assets/screenshot-qemu-live.png)
+
 ## Features
 
 - **Risk-free handheld testing**: Packages as an Android `boot.img` v0 (`pagesize=4096`) testable over `fastboot boot` without touching device firmware (`abl_a`).
-- **Btrfs Snapper snapshot selection**: Discovers `@/.snapshots/*/info.xml` entries, sorts newest-first, and boots any read-only snapshot directly with zero second-kernel boot delay via `switch_root`.
+- **Btrfs Snapper snapshot selection with writable RAM overlay**: Discovers `@/.snapshots/*/info.xml` entries, sorts newest-first, loads `overlay.ko` via `finit_module` when needed, and boots read-only snapshots with a writable `tmpfs` upper layer via `switch_root` without modifying the snapshot on disk.
 - **Multi-kernel `kexec` support**: Discovers Boot Loader Specification (`/boot/loader/entries/*.conf`) entries and standalone ESP kernel images (`/boot/KERNEL*`) for `kexec_file_load` handoff.
 - **Built-in USB RAM recovery**: Launches a USB gadget SSH recovery shell (`192.168.77.2`) straight from the boot menu.
 - **Zero external runtime dependencies**: Pure Rust `std` core binary with compiled-in 8x8 bitmap font and original 8-bit smiley face monitor pixel-art sprite.

@@ -84,7 +84,26 @@ def pack_cpio_gz(root_dir: pathlib.Path, out_path: pathlib.Path) -> bytes:
     return gz_bytes
 
 
-def build_standalone(binary: pathlib.Path, out_path: pathlib.Path) -> None:
+def stage_overlay_module(root: pathlib.Path, mod_path: pathlib.Path) -> None:
+    if (root / "lib").is_symlink():
+        mod_dir = root / "usr/lib/modules"
+    else:
+        mod_dir = root / "lib/modules"
+    mod_dir.mkdir(parents=True, exist_ok=True)
+    dst = mod_dir / "overlay.ko"
+    if mod_path.suffix == ".zst":
+        raw = subprocess.check_output(["zstd", "-dc", str(mod_path)])
+        dst.write_bytes(raw)
+    else:
+        shutil.copy2(mod_path, dst)
+    dst.chmod(0o644)
+
+
+def build_standalone(
+    binary: pathlib.Path,
+    out_path: pathlib.Path,
+    overlay_module: pathlib.Path | None,
+) -> None:
     with tempfile.TemporaryDirectory(prefix="omaboot-initrd-") as tmp:
         root = pathlib.Path(tmp)
         for d in ("dev", "proc", "sys", "run", "newroot"):
@@ -92,6 +111,8 @@ def build_standalone(binary: pathlib.Path, out_path: pathlib.Path) -> None:
         init_dst = root / "init"
         shutil.copy2(binary, init_dst)
         init_dst.chmod(0o755)
+        if overlay_module:
+            stage_overlay_module(root, overlay_module)
         gz = pack_cpio_gz(root, out_path)
         sha = hashlib.sha256(gz).hexdigest()
         print(f"Wrote standalone initramfs {out_path} ({len(gz)} bytes, SHA256 {sha})")
@@ -102,6 +123,7 @@ def build_overlay(
     base_bootimg: pathlib.Path,
     out_path: pathlib.Path,
     extra_cmdline: str,
+    overlay_module: pathlib.Path | None,
 ) -> None:
     raw_img = base_bootimg.read_bytes()
     kernel, ramdisk_gz, cmdline, name, os_ver, saddr = parse_boot_img_v0(raw_img)
@@ -122,6 +144,8 @@ def build_overlay(
             shutil.move(str(old_init), str(root / "init.legacy"))
         shutil.copy2(binary, old_init)
         old_init.chmod(0o755)
+        if overlay_module:
+            stage_overlay_module(root, overlay_module)
 
         ramdisk_out = root.parent / "ramdisk.cpio.gz"
         new_ramdisk = pack_cpio_gz(root, ramdisk_out)
@@ -145,6 +169,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Build Omaboot initramfs or Portal overlay boot.img.")
     parser.add_argument("--binary", required=True, type=pathlib.Path, help="Static omaboot ELF binary")
     parser.add_argument("--overlay-bootimg", type=pathlib.Path, help="Existing Portal Android boot.img v0")
+    parser.add_argument("--overlay-module", type=pathlib.Path, help="Optional overlay.ko or overlay.ko.zst for read-only snapshot boot")
     parser.add_argument("--extra-cmdline", default="", help="Extra kernel cmdline parameters")
     parser.add_argument("--output", required=True, type=pathlib.Path, help="Output file path")
     args = parser.parse_args()
@@ -154,9 +179,9 @@ def main() -> int:
         return 1
 
     if args.overlay_bootimg:
-        build_overlay(args.binary, args.overlay_bootimg, args.output, args.extra_cmdline)
+        build_overlay(args.binary, args.overlay_bootimg, args.output, args.extra_cmdline, args.overlay_module)
     else:
-        build_standalone(args.binary, args.output)
+        build_standalone(args.binary, args.output, args.overlay_module)
     return 0
 
 

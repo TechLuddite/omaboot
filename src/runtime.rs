@@ -9,7 +9,7 @@ use crate::render::{render_menu, Theme};
 use crate::snapper::discover_snapshots;
 use crate::sys::{
     self, LINUX_REBOOT_CMD_KEXEC, LINUX_REBOOT_CMD_POWER_OFF, LINUX_REBOOT_CMD_RESTART,
-    MNT_DETACH, MS_MOVE, MS_RDONLY,
+    MNT_DETACH, MS_MOVE, MS_NOATIME, MS_RDONLY,
 };
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
 const PROBE_BTRFS_DIR: &str = "/run/omaboot/btrfs";
 const PROBE_BOOT_DIR: &str = "/run/omaboot/boot";
 const STAGE_KEXEC_DIR: &str = "/run/omaboot/stage";
+const SNAP_LOWER_DIR: &str = "/run/omaboot/snap-lower";
+const SNAP_RW_DIR: &str = "/run/omaboot/snap-rw";
 const BOOT_LOG_PATH: &str = "/run/omaboot/boot.log";
 const NEWROOT_DIR: &str = "/newroot";
 
@@ -29,6 +31,7 @@ pub struct RuntimeConfig {
     pub boot_partname: String,
     pub default_subvol: String,
     pub timeout_secs: u32,
+    pub default_select: usize,
     pub rotate: Option<Rotation>,
     pub force_recovery: bool,
     pub console_input: bool,
@@ -42,7 +45,8 @@ impl Default for RuntimeConfig {
             root_partname: "OMARCHY_ROOT".to_string(),
             boot_partname: "OMARCHY_BOOT".to_string(),
             default_subvol: "/@".to_string(),
-            timeout_secs: 5,
+            timeout_secs: 3,
+            default_select: 0,
             rotate: None,
             force_recovery: false,
             console_input: false,
@@ -71,6 +75,10 @@ pub fn parse_cmdline(cmdline: &str) -> RuntimeConfig {
         } else if let Some(val) = token.strip_prefix("omaboot.timeout=") {
             if let Ok(secs) = val.parse::<u32>() {
                 cfg.timeout_secs = secs;
+            }
+        } else if let Some(val) = token.strip_prefix("omaboot.select=") {
+            if let Ok(idx) = val.parse::<usize>() {
+                cfg.default_select = idx;
             }
         } else if let Some(val) = token.strip_prefix("omaboot.rotate=") {
             if let Ok(deg) = val.parse::<u32>() {
@@ -271,6 +279,9 @@ pub fn run_initramfs() -> ! {
         &esp_images,
         countdown,
     );
+    if cfg.default_select < menu.entries.len() {
+        menu.selected = cfg.default_select;
+    }
 
     // Wait briefly for DRM fbdev (`msmdrmfb` on SM8550 probes ~400 ms after UFS `sda18`).
     let fb_appeared = wait_for_path("/dev/fb0", Duration::from_secs(3));
@@ -402,45 +413,164 @@ fn execute_target(target: &BootTarget, cfg: &RuntimeConfig, root_dev: Option<&st
     }
 }
 
+fn overlayfs_available() -> bool {
+    fs::read_to_string("/proc/filesystems")
+        .map(|s| s.lines().any(|l| l.trim().ends_with("overlay")))
+        .unwrap_or(false)
+}
+
+fn ensure_overlayfs_loaded() -> bool {
+    if overlayfs_available() {
+        return true;
+    }
+    for candidate in ["/lib/modules/overlay.ko", "/usr/lib/modules/overlay.ko"] {
+        if let Ok(f) = File::open(candidate) {
+            match sys::linux_finit_module(f.as_raw_fd()) {
+                Ok(()) => {
+                    log_console(&format!("loaded overlay module from {candidate}"));
+                    return overlayfs_available();
+                }
+                Err(err) => {
+                    log_console(&format!("failed to load {candidate}: {err}"));
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Comment out the `/` root mount line in an `fstab` file so `systemd-remount-fs` does not fail
+/// when `/` is mounted via `overlayfs` over a read-only Snapper snapshot.
+pub fn strip_root_fstab_entry(fstab: &str) -> String {
+    let mut out = String::with_capacity(fstab.len() + 64);
+    for line in fstab.lines() {
+        let trimmed = line.trim();
+        let is_root_mount = !trimmed.is_empty()
+            && !trimmed.starts_with('#')
+            && trimmed.split_whitespace().nth(1) == Some("/");
+        if is_root_mount {
+            out.push_str("# [omaboot overlay snapshot] ");
+            out.push_str(line);
+            out.push('\n');
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn try_mount_snapshot_overlay(dev: &str, subvol: &str, cfg: &RuntimeConfig) -> io::Result<()> {
+    if !ensure_overlayfs_loaded() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "overlayfs not available in kernel or initramfs",
+        ));
+    }
+    fs::create_dir_all(SNAP_LOWER_DIR)?;
+    fs::create_dir_all(SNAP_RW_DIR)?;
+
+    let lower_opts = format!("subvol={subvol}");
+    sys::linux_mount(
+        dev,
+        SNAP_LOWER_DIR,
+        Some("btrfs"),
+        MS_RDONLY | MS_NOATIME,
+        Some(&lower_opts),
+    )?;
+
+    let init_check = Path::new(SNAP_LOWER_DIR).join(cfg.init_binary.trim_start_matches('/'));
+    if !init_check.exists() {
+        let _ = sys::linux_umount(SNAP_LOWER_DIR, MNT_DETACH);
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{} missing inside snapshot {subvol}", cfg.init_binary),
+        ));
+    }
+
+    sys::linux_mount("tmpfs", SNAP_RW_DIR, Some("tmpfs"), 0, Some("mode=0755"))?;
+    let upper = format!("{SNAP_RW_DIR}/upper");
+    let work = format!("{SNAP_RW_DIR}/work");
+    fs::create_dir_all(&upper)?;
+    fs::create_dir_all(&work)?;
+
+    let ov_opts = format!("lowerdir={SNAP_LOWER_DIR},upperdir={upper},workdir={work}");
+    if let Err(err) = sys::linux_mount("overlay", NEWROOT_DIR, Some("overlay"), 0, Some(&ov_opts)) {
+        let _ = sys::linux_umount(SNAP_RW_DIR, MNT_DETACH);
+        let _ = sys::linux_umount(SNAP_LOWER_DIR, MNT_DETACH);
+        return Err(err);
+    }
+
+    // Rewrite only the RAM upper copy of /etc/fstab to skip remounting `/` over overlayfs.
+    let fstab_path = Path::new(NEWROOT_DIR).join("etc/fstab");
+    if let Ok(existing) = fs::read_to_string(&fstab_path) {
+        let patched = strip_root_fstab_entry(&existing);
+        let _ = fs::write(&fstab_path, patched);
+    }
+
+    log_console(&format!(
+        "mounted overlayfs over read-only snapshot {dev} ({subvol}) at {NEWROOT_DIR}"
+    ));
+    Ok(())
+}
+
 fn mount_and_switch_root(
     dev: &str,
     subvol: &str,
     read_only: bool,
     cfg: &RuntimeConfig,
 ) -> io::Result<()> {
-    let mut attempts: Vec<(&str, u64, String)> = Vec::new();
-    if let Some(ref rf) = cfg.rootflags_override {
-        attempts.push(("btrfs", 0, rf.clone()));
-    }
-    let flags = if read_only { MS_RDONLY } else { 0 };
-    attempts.push((
-        "btrfs",
-        flags,
-        format!("noatime,compress=zstd:1,subvol={subvol}"),
-    ));
-    attempts.push(("btrfs", flags, format!("subvol={subvol}")));
-    if subvol == cfg.default_subvol {
-        attempts.push(("btrfs", 0, String::new()));
-        attempts.push(("ext4", 0, String::new()));
+    let mut mounted = false;
+
+    if read_only {
+        match try_mount_snapshot_overlay(dev, subvol, cfg) {
+            Ok(()) => mounted = true,
+            Err(err) => {
+                log_console(&format!(
+                    "overlayfs snapshot mount failed ({err}); falling back to direct read-only mount"
+                ));
+            }
+        }
     }
 
-    let mut mounted = false;
-    for (fstype, mflags, opts) in &attempts {
-        let opt_ref = if opts.is_empty() {
-            None
+    if !mounted {
+        let mut attempts: Vec<(&str, u64, String)> = Vec::new();
+        if let Some(ref rf) = cfg.rootflags_override {
+            attempts.push(("btrfs", 0, rf.clone()));
+        }
+        let flags = if read_only {
+            MS_RDONLY | MS_NOATIME
         } else {
-            Some(opts.as_str())
+            MS_NOATIME
         };
-        if sys::linux_mount(dev, NEWROOT_DIR, Some(fstype), *mflags as _, opt_ref).is_ok() {
-            let init_check = Path::new(NEWROOT_DIR).join(cfg.init_binary.trim_start_matches('/'));
-            if init_check.exists() {
-                mounted = true;
-                log_console(&format!(
-                    "mounted {dev} ({fstype}, opts={opts}) at {NEWROOT_DIR}"
-                ));
-                break;
+        attempts.push((
+            "btrfs",
+            flags,
+            format!("compress=zstd:1,subvol={subvol}"),
+        ));
+        attempts.push(("btrfs", flags, format!("subvol={subvol}")));
+        if subvol == cfg.default_subvol {
+            attempts.push(("btrfs", 0, String::new()));
+            attempts.push(("ext4", 0, String::new()));
+        }
+
+        for (fstype, mflags, opts) in &attempts {
+            let opt_ref = if opts.is_empty() {
+                None
+            } else {
+                Some(opts.as_str())
+            };
+            if sys::linux_mount(dev, NEWROOT_DIR, Some(fstype), *mflags as _, opt_ref).is_ok() {
+                let init_check = Path::new(NEWROOT_DIR).join(cfg.init_binary.trim_start_matches('/'));
+                if init_check.exists() {
+                    mounted = true;
+                    log_console(&format!(
+                        "mounted {dev} ({fstype}, opts={opts}) at {NEWROOT_DIR}"
+                    ));
+                    break;
+                }
+                let _ = sys::linux_umount(NEWROOT_DIR, MNT_DETACH);
             }
-            let _ = sys::linux_umount(NEWROOT_DIR, MNT_DETACH);
         }
     }
 
@@ -521,6 +651,19 @@ mod tests {
             cfg.rootflags_override.as_deref(),
             Some("subvol=/@/.snapshots/2/snapshot")
         );
+    }
+
+    #[test]
+    fn strips_only_root_mount_from_overlay_fstab() {
+        let fstab = "\
+PARTLABEL=OMARCHY_ROOT / btrfs rw,subvol=/@ 0 0
+PARTLABEL=OMARCHY_ROOT /home btrfs rw,subvol=/@home 0 0
+PARTLABEL=OMARCHY_BOOT /boot vfat rw 0 2
+";
+        let out = strip_root_fstab_entry(fstab);
+        assert!(out.contains("# [omaboot overlay snapshot] PARTLABEL=OMARCHY_ROOT / btrfs"));
+        assert!(out.contains("\nPARTLABEL=OMARCHY_ROOT /home btrfs"));
+        assert!(out.contains("\nPARTLABEL=OMARCHY_BOOT /boot vfat"));
     }
 
     #[test]
