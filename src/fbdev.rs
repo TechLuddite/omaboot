@@ -125,6 +125,7 @@ pub fn blit_canvas_to_slice(
 pub struct Framebuffer {
     file: std::fs::File,
     tty_file: Option<std::fs::File>,
+    restore_text_on_drop: bool,
     mmap_ptr: Option<*mut u8>,
     len: usize,
     backbuf: Vec<u8>,
@@ -188,12 +189,19 @@ impl Framebuffer {
         Ok(Self {
             file,
             tty_file,
+            restore_text_on_drop: true,
             mmap_ptr,
             len: mmap_len,
             backbuf: vec![0u8; frame_len],
             geom,
             rotation,
         })
+    }
+
+    /// Leave `/dev/tty0` in `KD_GRAPHICS` on drop so `fbcon` does not overwrite the final handoff
+    /// splash across `switch_root` before Plymouth or a Wayland compositor takes DRM master.
+    pub fn retain_splash_on_drop(&mut self) {
+        self.restore_text_on_drop = false;
     }
 
     pub fn logical_size(&self) -> (usize, usize) {
@@ -230,8 +238,10 @@ impl Framebuffer {
 
 impl Drop for Framebuffer {
     fn drop(&mut self) {
-        if let Some(ref tty) = self.tty_file {
-            sys::tty_set_graphics_mode(tty.as_raw_fd(), false);
+        if self.restore_text_on_drop {
+            if let Some(ref tty) = self.tty_file {
+                sys::tty_set_graphics_mode(tty.as_raw_fd(), false);
+            }
         }
         if let Some(ptr) = self.mmap_ptr {
             let _ = sys::munmap_raw(ptr, self.len);

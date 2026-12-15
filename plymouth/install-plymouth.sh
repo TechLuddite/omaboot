@@ -47,4 +47,14 @@ Theme=omaboot
 ShowDelay=0
 EOF
 
+# Retain the Plymouth splash across autologin getty/uwsm startup until the compositor takes DRM master.
+install -d -m 0755 /etc/systemd/system/plymouth-quit.service.d
+cat > /etc/systemd/system/plymouth-quit.service.d/10-omaboot-retain.conf <<'EOF'
+[Service]
+ExecStart=
+ExecStart=-/usr/bin/plymouth quit --retain-splash
+EOF
+
+systemctl daemon-reload 2>/dev/null || true
+
 echo "Installed Omaboot Plymouth theme and theme-set hook for $USER_NAME."
