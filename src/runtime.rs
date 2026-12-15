@@ -36,6 +36,7 @@ pub struct RuntimeConfig {
     pub rotate: Option<Rotation>,
     pub force_recovery: bool,
     pub console_input: bool,
+    pub quiet: bool,
     pub rootflags_override: Option<String>,
     pub init_binary: String,
 }
@@ -51,6 +52,7 @@ impl Default for RuntimeConfig {
             rotate: None,
             force_recovery: false,
             console_input: false,
+            quiet: false,
             rootflags_override: None,
             init_binary: "/sbin/init".to_string(),
         }
@@ -89,6 +91,8 @@ pub fn parse_cmdline(cmdline: &str) -> RuntimeConfig {
             cfg.force_recovery = true;
         } else if token == "omaboot.console_input=1" || token == "omaboot.console_input" {
             cfg.console_input = true;
+        } else if token == "quiet" {
+            cfg.quiet = true;
         } else if let Some(val) = token.strip_prefix("omaboot.init=") {
             if !val.is_empty() {
                 cfg.init_binary = val.to_string();
@@ -102,6 +106,8 @@ pub fn parse_cmdline(cmdline: &str) -> RuntimeConfig {
     cfg
 }
 
+static CONSOLE_QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn log_console(msg: &str) {
     let uptime = fs::read_to_string("/proc/uptime")
         .ok()
@@ -109,10 +115,12 @@ fn log_console(msg: &str) {
         .unwrap_or_else(|| "0.00".to_string());
     let line = format!("[omaboot {uptime}s] {msg}\n");
 
-    if let Ok(mut f) = OpenOptions::new().write(true).open("/dev/console") {
-        let _ = f.write_all(line.as_bytes());
-    } else {
-        eprint!("{line}");
+    if !CONSOLE_QUIET.load(std::sync::atomic::Ordering::Relaxed) {
+        if let Ok(mut f) = OpenOptions::new().write(true).open("/dev/console") {
+            let _ = f.write_all(line.as_bytes());
+        } else {
+            eprint!("{line}");
+        }
     }
 
     let _ = fs::create_dir_all("/run/omaboot");
@@ -220,6 +228,9 @@ pub fn run_initramfs() -> ! {
 
     let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
     let cfg = parse_cmdline(&cmdline);
+    if cfg.quiet && !cfg.console_input {
+        CONSOLE_QUIET.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 
     if cfg.force_recovery {
         log_console("omaboot.recovery requested on cmdline");
@@ -402,6 +413,9 @@ pub fn run_initramfs() -> ! {
         let (lw, lh) = f.logical_size();
         let splash = render_splash(&splash_msg, lw, lh, &theme);
         let _ = f.present(&splash);
+        if cfg.quiet && matches!(chosen, BootTarget::SwitchRootSubvol { .. }) {
+            f.retain_splash_on_drop();
+        }
     }
 
     drop(mux);

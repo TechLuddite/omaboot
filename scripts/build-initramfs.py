@@ -161,6 +161,7 @@ def build_overlay(
                 "logo.nologo",
                 "vt.global_cursor_default=0",
                 "rd.udev.log_level=3",
+                "systemd.show_status=false",
                 "splash",
             ]
         )
