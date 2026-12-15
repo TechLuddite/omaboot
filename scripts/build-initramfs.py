@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""Build an Omaboot initramfs (.cpio.gz) or overlay Omaboot onto a Portal boot.img v0.
+
+Modes:
+  1. Standalone initramfs:
+     build-initramfs.py --binary target/x86_64-unknown-linux-musl/release/omaboot \
+                        --output initramfs.cpio.gz
+
+  2. Overlay onto an existing proven Portal Android boot.img v0 (preserves kernel+DTB,
+     BusyBox, /bootstrap-init USB RAM recovery, and kernel cmdline; installs omaboot as /init):
+     build-initramfs.py --binary target/aarch64-unknown-linux-musl/release/omaboot \
+                        --overlay-bootimg /path/to/KERNEL.7.4-rc4-npu-ll-btrfs.img \
+                        --output omaboot-portal.img
+"""
+
+import argparse
+import gzip
+import hashlib
+import os
+import pathlib
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+
+import importlib.util
+
+_BOOTIMG_SPEC = importlib.util.spec_from_file_location(
+    "build_portal_bootimg",
+    pathlib.Path(__file__).resolve().parent / "build-portal-bootimg.py",
+)
+assert _BOOTIMG_SPEC and _BOOTIMG_SPEC.loader
+bootimg_lib = importlib.util.module_from_spec(_BOOTIMG_SPEC)
+_BOOTIMG_SPEC.loader.exec_module(bootimg_lib)
+
+
+def parse_boot_img_v0(data: bytes):
+    if len(data) < 576 or data[:8] != b"ANDROID!":
+        raise ValueError("input is not an Android boot.img v0")
+    (
+        _magic,
+        ksize,
+        _kaddr,
+        rsize,
+        _raddr,
+        _ssize,
+        _saddr,
+        _tags,
+        page_size,
+        hdr_ver,
+        _os_ver,
+        name_raw,
+        cmdline_raw,
+    ) = struct.unpack("<8s10I16s512s", data[:576])
+    if hdr_ver != 0:
+        raise ValueError(f"unsupported header version {hdr_ver}")
+
+    def align(n: int) -> int:
+        return ((n + page_size - 1) // page_size) * page_size
+
+    k_off = page_size
+    r_off = k_off + align(ksize)
+    kernel = data[k_off : k_off + ksize]
+    ramdisk = data[r_off : r_off + rsize]
+    cmdline = cmdline_raw.split(b"\x00", 1)[0].decode("ascii", "replace")
+    name = name_raw.split(b"\x00", 1)[0].decode("ascii", "replace")
+    return kernel, ramdisk, cmdline, name
+
+
+def pack_cpio_gz(root_dir: pathlib.Path, out_path: pathlib.Path) -> bytes:
+    entries = []
+    for base, dirs, files in os.walk(root_dir):
+        dirs.sort()
+        files.sort()
+        rel_base = pathlib.Path(base).relative_to(root_dir)
+        if str(rel_base) != ".":
+            entries.append(str(rel_base))
+        for fname in files:
+            p = rel_base / fname if str(rel_base) != "." else pathlib.Path(fname)
+            entries.append(str(p))
+
+    cpio_proc = subprocess.run(
+        ["cpio", "--quiet", "-H", "newc", "-o", "--owner=0:0"],
+        cwd=root_dir,
+        input=("\n".join(entries) + "\n").encode("utf-8"),
+        capture_output=True,
+        check=True,
+    )
+    gz_bytes = gzip.compress(cpio_proc.stdout, compresslevel=6, mtime=0)
+    out_path.write_bytes(gz_bytes)
+    return gz_bytes
+
+
+def build_standalone(binary: pathlib.Path, out_path: pathlib.Path) -> None:
+    with tempfile.TemporaryDirectory(prefix="omaboot-initrd-") as tmp:
+        root = pathlib.Path(tmp)
+        for d in ("dev", "proc", "sys", "run", "newroot"):
+            (root / d).mkdir(parents=True, exist_ok=True)
+        init_dst = root / "init"
+        shutil.copy2(binary, init_dst)
+        init_dst.chmod(0o755)
+        gz = pack_cpio_gz(root, out_path)
+        sha = hashlib.sha256(gz).hexdigest()
+        print(f"Wrote standalone initramfs {out_path} ({len(gz)} bytes, SHA256 {sha})")
+
+
+def build_overlay(
+    binary: pathlib.Path,
+    base_bootimg: pathlib.Path,
+    out_path: pathlib.Path,
+    extra_cmdline: str,
+) -> None:
+    raw_img = base_bootimg.read_bytes()
+    kernel, ramdisk_gz, cmdline, _name = parse_boot_img_v0(raw_img)
+    if ramdisk_gz[:2] != b"\x1f\x8b":
+        raise ValueError("expected gzip-compressed ramdisk inside base boot.img")
+    cpio_raw = gzip.decompress(ramdisk_gz)
+
+    with tempfile.TemporaryDirectory(prefix="omaboot-overlay-") as tmp:
+        root = pathlib.Path(tmp)
+        subprocess.run(
+            ["cpio", "--quiet", "-idm", "--no-absolute-filenames"],
+            cwd=root,
+            input=cpio_raw,
+            check=True,
+        )
+        old_init = root / "init"
+        if old_init.exists():
+            shutil.move(str(old_init), str(root / "init.legacy"))
+        shutil.copy2(binary, old_init)
+        old_init.chmod(0o755)
+
+        ramdisk_out = root.parent / "ramdisk.cpio.gz"
+        new_ramdisk = pack_cpio_gz(root, ramdisk_out)
+
+    final_cmdline = f"{cmdline} {extra_cmdline}".strip() if extra_cmdline else cmdline
+    new_boot = bootimg_lib.build_boot_image(kernel, new_ramdisk, final_cmdline, name="omaboot")
+    out_path.write_bytes(new_boot)
+    sha = hashlib.sha256(new_boot).hexdigest()
+    print(f"Wrote overlay boot.img {out_path} ({len(new_boot)} bytes, SHA256 {sha})")
+    print(f"cmdline: {final_cmdline}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Build Omaboot initramfs or Portal overlay boot.img.")
+    parser.add_argument("--binary", required=True, type=pathlib.Path, help="Static omaboot ELF binary")
+    parser.add_argument("--overlay-bootimg", type=pathlib.Path, help="Existing Portal Android boot.img v0")
+    parser.add_argument("--extra-cmdline", default="", help="Extra kernel cmdline parameters")
+    parser.add_argument("--output", required=True, type=pathlib.Path, help="Output file path")
+    args = parser.parse_args()
+
+    if not args.binary.is_file():
+        print(f"Missing omaboot binary: {args.binary}", file=sys.stderr)
+        return 1
+
+    if args.overlay_bootimg:
+        build_overlay(args.binary, args.overlay_bootimg, args.output, args.extra_cmdline)
+    else:
+        build_standalone(args.binary, args.output)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
