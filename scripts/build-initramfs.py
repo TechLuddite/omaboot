@@ -45,11 +45,11 @@ def parse_boot_img_v0(data: bytes):
         rsize,
         _raddr,
         _ssize,
-        _saddr,
+        saddr,
         _tags,
         page_size,
         hdr_ver,
-        _os_ver,
+        os_ver,
         name_raw,
         cmdline_raw,
     ) = struct.unpack("<8s10I16s512s", data[:576])
@@ -65,25 +65,17 @@ def parse_boot_img_v0(data: bytes):
     ramdisk = data[r_off : r_off + rsize]
     cmdline = cmdline_raw.split(b"\x00", 1)[0].decode("ascii", "replace")
     name = name_raw.split(b"\x00", 1)[0].decode("ascii", "replace")
-    return kernel, ramdisk, cmdline, name
+    return kernel, ramdisk, cmdline, name, os_ver, saddr
 
 
 def pack_cpio_gz(root_dir: pathlib.Path, out_path: pathlib.Path) -> bytes:
-    entries = []
-    for base, dirs, files in os.walk(root_dir):
-        dirs.sort()
-        files.sort()
-        rel_base = pathlib.Path(base).relative_to(root_dir)
-        if str(rel_base) != ".":
-            entries.append(str(rel_base))
-        for fname in files:
-            p = rel_base / fname if str(rel_base) != "." else pathlib.Path(fname)
-            entries.append(str(p))
-
+    # Use find -print0 so directory symlinks (bin -> usr/bin, sbin -> usr/sbin, lib -> usr/lib)
+    # are preserved faithfully in the newc cpio archive.
+    names = subprocess.check_output(["find", ".", "-print0"], cwd=root_dir)
     cpio_proc = subprocess.run(
-        ["cpio", "--quiet", "-H", "newc", "-o", "--owner=0:0"],
+        ["cpio", "--quiet", "--null", "-H", "newc", "-o", "--owner=0:0"],
         cwd=root_dir,
-        input=("\n".join(entries) + "\n").encode("utf-8"),
+        input=names,
         capture_output=True,
         check=True,
     )
@@ -112,7 +104,7 @@ def build_overlay(
     extra_cmdline: str,
 ) -> None:
     raw_img = base_bootimg.read_bytes()
-    kernel, ramdisk_gz, cmdline, _name = parse_boot_img_v0(raw_img)
+    kernel, ramdisk_gz, cmdline, name, os_ver, saddr = parse_boot_img_v0(raw_img)
     if ramdisk_gz[:2] != b"\x1f\x8b":
         raise ValueError("expected gzip-compressed ramdisk inside base boot.img")
     cpio_raw = gzip.decompress(ramdisk_gz)
@@ -135,7 +127,14 @@ def build_overlay(
         new_ramdisk = pack_cpio_gz(root, ramdisk_out)
 
     final_cmdline = f"{cmdline} {extra_cmdline}".strip() if extra_cmdline else cmdline
-    new_boot = bootimg_lib.build_boot_image(kernel, new_ramdisk, final_cmdline, name="omaboot")
+    new_boot = bootimg_lib.build_boot_image(
+        kernel,
+        new_ramdisk,
+        final_cmdline,
+        name=name,
+        os_version=os_ver,
+        second_addr=saddr,
+    )
     out_path.write_bytes(new_boot)
     sha = hashlib.sha256(new_boot).hexdigest()
     print(f"Wrote overlay boot.img {out_path} ({len(new_boot)} bytes, SHA256 {sha})")

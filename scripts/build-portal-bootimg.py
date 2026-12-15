@@ -17,8 +17,9 @@ PAGE_SIZE = 4096
 BASE_ADDR = 0x00000000
 KERNEL_OFFSET = 0x00008000
 RAMDISK_OFFSET = 0x01000000
-SECOND_OFFSET = 0x00F00000
+SECOND_OFFSET = 0x00000000
 TAGS_OFFSET = 0x00000100
+DEFAULT_OS_VERSION = 0x1A0001AA  # Android 13.0.0 / 2026-10 patch level (Qualcomm ABL v0)
 
 
 def pad_to_page(data: bytes, page_size: int = PAGE_SIZE) -> bytes:
@@ -26,7 +27,14 @@ def pad_to_page(data: bytes, page_size: int = PAGE_SIZE) -> bytes:
     return data if rem == 0 else data + (b"\x00" * (page_size - rem))
 
 
-def build_boot_image(kernel: bytes, ramdisk: bytes, cmdline: str, name: str = "omaboot") -> bytes:
+def build_boot_image(
+    kernel: bytes,
+    ramdisk: bytes,
+    cmdline: str,
+    name: str = "",
+    os_version: int = DEFAULT_OS_VERSION,
+    second_addr: int = BASE_ADDR + SECOND_OFFSET,
+) -> bytes:
     cmdline_bytes = cmdline.encode("ascii")
     if len(cmdline_bytes) > 511:
         raise ValueError("cmdline exceeds 511 ASCII bytes for Android boot.img v0")
@@ -49,11 +57,11 @@ def build_boot_image(kernel: bytes, ramdisk: bytes, cmdline: str, name: str = "o
         len(ramdisk),
         BASE_ADDR + RAMDISK_OFFSET,
         0,
-        BASE_ADDR + SECOND_OFFSET,
+        second_addr,
         BASE_ADDR + TAGS_OFFSET,
         PAGE_SIZE,
         0,  # header_version v0
-        0,  # os_version
+        os_version,
         name_bytes.ljust(16, b"\x00"),
         cmdline_bytes.ljust(512, b"\x00"),
         image_id,
