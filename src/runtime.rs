@@ -224,13 +224,14 @@ fn render_console_menu(menu: &BootMenu) {
 /// Entrypoint for real PID 1 / initramfs execution (`omaboot --init` or invoked as `/init`).
 pub fn run_initramfs() -> ! {
     ensure_early_mounts();
-    log_console(&format!("Omaboot {} starting", env!("CARGO_PKG_VERSION")));
 
     let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
     let cfg = parse_cmdline(&cmdline);
     if cfg.quiet && !cfg.console_input {
         CONSOLE_QUIET.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+
+    log_console(&format!("Omaboot {} starting", env!("CARGO_PKG_VERSION")));
 
     if cfg.force_recovery {
         log_console("omaboot.recovery requested on cmdline");
