@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain and musl targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+          targets: x86_64-unknown-linux-musl, aarch64-unknown-linux-musl
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run unit and offscreen tests
+        run: cargo test
+
+      - name: Run clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Build static x86_64 musl release binary
+        run: cargo build --release --target x86_64-unknown-linux-musl
+
+      - name: Build static aarch64 musl release binary
+        run: cargo build --release --target aarch64-unknown-linux-musl
+
+      - name: Verify static ELF targets
+        run: |
+          file target/x86_64-unknown-linux-musl/release/omaboot
+          file target/aarch64-unknown-linux-musl/release/omaboot
+
+      - name: Audit public tree
+        run: python3 scripts/audit-public-tree.py

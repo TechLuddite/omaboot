@@ -7,11 +7,11 @@ use crate::fbdev::{Framebuffer, Rotation};
 use crate::menu::{BootMenu, BootTarget};
 use crate::render::{render_menu, render_splash, Theme};
 use crate::snapper::discover_snapshots;
-use crate::theme::discover_theme;
 use crate::sys::{
-    self, LINUX_REBOOT_CMD_KEXEC, LINUX_REBOOT_CMD_POWER_OFF, LINUX_REBOOT_CMD_RESTART,
-    MNT_DETACH, MS_MOVE, MS_NOATIME, MS_RDONLY,
+    self, LINUX_REBOOT_CMD_KEXEC, LINUX_REBOOT_CMD_POWER_OFF, LINUX_REBOOT_CMD_RESTART, MNT_DETACH,
+    MS_MOVE, MS_NOATIME, MS_RDONLY,
 };
+use crate::theme::discover_theme;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
@@ -208,7 +208,9 @@ fn render_console_menu(menu: &BootMenu) {
     let mut lines = String::new();
     lines.push_str(&format!("\n=== {} ({}) ===\n", menu.title, menu.subtitle));
     match menu.countdown_secs {
-        Some(s) => lines.push_str(&format!("Auto-boot in {s}s (j/k or arrows, Enter to boot)\n")),
+        Some(s) => lines.push_str(&format!(
+            "Auto-boot in {s}s (j/k or arrows, Enter to boot)\n"
+        )),
         None => lines.push_str("Countdown paused (j/k or arrows, Enter to boot)\n"),
     }
     for (idx, entry) in menu.entries.iter().enumerate() {
@@ -251,8 +253,14 @@ pub fn run_initramfs() -> ! {
     let mut btrfs_mounted = false;
     if let Some(ref dev) = root_dev {
         let _ = fs::create_dir_all(PROBE_BTRFS_DIR);
-        if sys::linux_mount(dev, PROBE_BTRFS_DIR, Some("btrfs"), MS_RDONLY, Some("subvolid=5"))
-            .is_ok()
+        if sys::linux_mount(
+            dev,
+            PROBE_BTRFS_DIR,
+            Some("btrfs"),
+            MS_RDONLY,
+            Some("subvolid=5"),
+        )
+        .is_ok()
         {
             btrfs_mounted = true;
             let snaps_dir = Path::new(PROBE_BTRFS_DIR).join("@/.snapshots");
@@ -398,7 +406,9 @@ pub fn run_initramfs() -> ! {
     // `switch_root` into Plymouth / Hyprland stays visually continuous.
     if let Some(ref mut f) = fb {
         let splash_msg = match &chosen {
-            BootTarget::SwitchRootSubvol { subvol, read_only, .. } => {
+            BootTarget::SwitchRootSubvol {
+                subvol, read_only, ..
+            } => {
                 if *read_only {
                     format!("Starting snapshot {subvol}...")
                 } else {
@@ -603,11 +613,7 @@ fn mount_and_switch_root(
         } else {
             MS_NOATIME
         };
-        attempts.push((
-            "btrfs",
-            flags,
-            format!("compress=zstd:1,subvol={subvol}"),
-        ));
+        attempts.push(("btrfs", flags, format!("compress=zstd:1,subvol={subvol}")));
         attempts.push(("btrfs", flags, format!("subvol={subvol}")));
         if subvol == cfg.default_subvol {
             attempts.push(("btrfs", 0, String::new()));
@@ -621,7 +627,8 @@ fn mount_and_switch_root(
                 Some(opts.as_str())
             };
             if sys::linux_mount(dev, NEWROOT_DIR, Some(fstype), *mflags as _, opt_ref).is_ok() {
-                let init_check = Path::new(NEWROOT_DIR).join(cfg.init_binary.trim_start_matches('/'));
+                let init_check =
+                    Path::new(NEWROOT_DIR).join(cfg.init_binary.trim_start_matches('/'));
                 if init_check.exists() {
                     mounted = true;
                     log_console(&format!(
@@ -649,9 +656,16 @@ fn mount_and_switch_root(
     }
 
     // Prefer BusyBox switch_root when packaged in the initramfs, else use native Rust switch_root.
-    for candidate in ["/sbin/switch_root", "/usr/bin/switch_root", "/bin/switch_root"] {
+    for candidate in [
+        "/sbin/switch_root",
+        "/usr/bin/switch_root",
+        "/bin/switch_root",
+    ] {
         if Path::new(candidate).exists() {
-            log_console(&format!("exec {candidate} {NEWROOT_DIR} {}", cfg.init_binary));
+            log_console(&format!(
+                "exec {candidate} {NEWROOT_DIR} {}",
+                cfg.init_binary
+            ));
             let err = sys::exec_program(candidate, &[NEWROOT_DIR, &cfg.init_binary]);
             log_console(&format!("{candidate} exec failed: {err}"));
         }
@@ -661,7 +675,11 @@ fn mount_and_switch_root(
     sys::native_switch_root(NEWROOT_DIR, &cfg.init_binary)
 }
 
-fn kexec_from_files(kernel_path: &Path, initrd_path: Option<&Path>, cmdline: &str) -> io::Result<()> {
+fn kexec_from_files(
+    kernel_path: &Path,
+    initrd_path: Option<&Path>,
+    cmdline: &str,
+) -> io::Result<()> {
     let kernel_file = File::open(kernel_path)?;
     let (initrd_file, flags) = match initrd_path {
         Some(p) => (Some(File::open(p)?), 0u64),

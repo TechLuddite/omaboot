@@ -141,7 +141,10 @@ mod tests {
         let off = (3 * 2) * 4;
         assert_eq!(&rot.pixels[off..off + 4], &[0xf3, 0x8d, 0x70, 0xff]);
 
-        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let out = std::env::temp_dir().join(format!("omaboot-png-test-{nonce}.png"));
         write_png(&rot, &out).unwrap();
         let bytes = fs::read(&out).unwrap();

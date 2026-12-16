@@ -79,7 +79,12 @@ pub fn map_event(event: RawInputEvent) -> Option<MenuInput> {
 }
 
 /// Map a touchscreen tap `(y, row_top, row_height, row_count)` to a menu row index.
-pub fn hit_test_row(y: usize, row_top: usize, row_height: usize, row_count: usize) -> Option<usize> {
+pub fn hit_test_row(
+    y: usize,
+    row_top: usize,
+    row_height: usize,
+    row_count: usize,
+) -> Option<usize> {
     if row_height == 0 || y < row_top {
         return None;
     }

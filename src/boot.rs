@@ -98,11 +98,17 @@ pub fn build_plan(target: &BootTarget) -> ExecutionPlan {
         },
         BootTarget::Reboot => ExecutionPlan {
             action: "reboot".to_string(),
-            steps: vec!["sync()".to_string(), "reboot(LINUX_REBOOT_CMD_RESTART)".to_string()],
+            steps: vec![
+                "sync()".to_string(),
+                "reboot(LINUX_REBOOT_CMD_RESTART)".to_string(),
+            ],
         },
         BootTarget::Poweroff => ExecutionPlan {
             action: "poweroff".to_string(),
-            steps: vec!["sync()".to_string(), "reboot(LINUX_REBOOT_CMD_POWER_OFF)".to_string()],
+            steps: vec![
+                "sync()".to_string(),
+                "reboot(LINUX_REBOOT_CMD_POWER_OFF)".to_string(),
+            ],
         },
     }
 }

@@ -242,7 +242,10 @@ impl Theme {
 /// Discover the active Omarchy `colors.toml` under a mounted Btrfs top-level root (e.g.
 /// `/run/omaboot/btrfs` containing `@home/<user>/.local/state/omarchy/current/theme/colors.toml`)
 /// or fallback `/boot/omaboot-theme.toml`.
-pub fn discover_theme(btrfs_top: Option<&Path>, boot_root: Option<&Path>) -> Option<(Theme, PathBuf)> {
+pub fn discover_theme(
+    btrfs_top: Option<&Path>,
+    boot_root: Option<&Path>,
+) -> Option<(Theme, PathBuf)> {
     let mut candidates: Vec<(SystemTime, PathBuf)> = Vec::new();
 
     if let Some(top) = btrfs_top {
@@ -322,7 +325,11 @@ fn blend(base: Rgba, target: Rgba, pct_target: u16) -> Rgba {
     let p = pct_target.min(100);
     let inv = 100 - p;
     let ch = |a: u8, b: u8| -> u8 { ((u16::from(a) * inv + u16::from(b) * p) / 100) as u8 };
-    Rgba::rgb(ch(base.r, target.r), ch(base.g, target.g), ch(base.b, target.b))
+    Rgba::rgb(
+        ch(base.r, target.r),
+        ch(base.g, target.g),
+        ch(base.b, target.b),
+    )
 }
 
 fn luminance(c: Rgba) -> u16 {
@@ -373,7 +380,10 @@ foreground = "#4c4f69"
 
     #[test]
     fn discovers_theme_under_btrfs_home_subvol() {
-        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let top = std::env::temp_dir().join(format!("omaboot-theme-test-{nonce}"));
         let dir = top.join("@home/demo/.local/state/omarchy/current/theme");
         fs::create_dir_all(&dir).unwrap();

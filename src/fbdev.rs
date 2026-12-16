@@ -164,7 +164,11 @@ impl Framebuffer {
         let mmap_ptr = sys::mmap_rw(fd, mmap_len).ok();
 
         // Silence kernel fbcon VT cursor while Omaboot owns the framebuffer.
-        let tty_file = OpenOptions::new().read(true).write(true).open("/dev/tty0").ok();
+        let tty_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty0")
+            .ok();
         if let Some(ref tty) = tty_file {
             sys::tty_set_graphics_mode(tty.as_raw_fd(), true);
         }
@@ -262,9 +266,21 @@ mod tests {
             phys_height: 6,
             stride_bytes: 20, // 4 pixels * 4 bytes = 16, plus 4 bytes row padding
             bytes_per_pixel: 4,
-            red: FbBitfield { offset: 16, length: 8, msb_right: 0 },
-            green: FbBitfield { offset: 8, length: 8, msb_right: 0 },
-            blue: FbBitfield { offset: 0, length: 8, msb_right: 0 },
+            red: FbBitfield {
+                offset: 16,
+                length: 8,
+                msb_right: 0,
+            },
+            green: FbBitfield {
+                offset: 8,
+                length: 8,
+                msb_right: 0,
+            },
+            blue: FbBitfield {
+                offset: 0,
+                length: 8,
+                msb_right: 0,
+            },
         };
         assert_eq!(geom.logical_dimensions(Rotation::Deg90), (6, 4));
 

@@ -274,7 +274,13 @@ pub fn render_menu(menu: &BootMenu, width: usize, height: usize, theme: &Theme) 
 
     // Footer legend with explicit key/gamepad/button glyphs.
     let footer_y = height.saturating_sub(margin + 24);
-    canvas.fill_rect(margin, footer_y.saturating_sub(14), list_w, 2, theme.panel_border);
+    canvas.fill_rect(
+        margin,
+        footer_y.saturating_sub(14),
+        list_w,
+        2,
+        theme.panel_border,
+    );
     canvas.draw_text(
         margin,
         footer_y,
@@ -373,7 +379,13 @@ pub fn render_plymouth_dir(out_dir: &Path, theme: &Theme) -> io::Result<()> {
         out_dir.join("theme.txt"),
         format!(
             "name={}\nbg=#{:02x}{:02x}{:02x}\naccent=#{:02x}{:02x}{:02x}\n",
-            theme.name, theme.bg.r, theme.bg.g, theme.bg.b, theme.accent.r, theme.accent.g, theme.accent.b
+            theme.name,
+            theme.bg.r,
+            theme.bg.g,
+            theme.bg.b,
+            theme.accent.r,
+            theme.accent.g,
+            theme.accent.b
         ),
     )?;
     Ok(())

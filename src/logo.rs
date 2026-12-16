@@ -107,7 +107,10 @@ mod tests {
         for row in LOGO_GRID {
             for &b in row.as_bytes() {
                 assert!(
-                    matches!(b, b'.' | b'#' | b'L' | b'B' | b'D' | b'S' | b'G' | b'P' | b'A'),
+                    matches!(
+                        b,
+                        b'.' | b'#' | b'L' | b'B' | b'D' | b'S' | b'G' | b'P' | b'A'
+                    ),
                     "unexpected logo token: {}",
                     b as char
                 );
@@ -116,7 +119,10 @@ mod tests {
                 }
             }
         }
-        assert!(phosphor_pixels >= 24, "smiley face should have visible phosphor pixels");
+        assert!(
+            phosphor_pixels >= 24,
+            "smiley face should have visible phosphor pixels"
+        );
     }
 
     #[test]
