@@ -2,44 +2,98 @@
 
 ## Overview
 
-Omaboot uses **Architecture A**: a small Linux kernel + initramfs boot manager rather than replacing the Qualcomm UEFI/ABL bootloader (`abl_a`).
+Omaboot uses Architecture A: a static Linux PID 1 boot manager inside an initramfs rather than replacing the Qualcomm UEFI/ABL bootloader (`abl_a`).
 
-On ARM64 handhelds such as the AYN Odin 2 Portal (SM8550, ROCKNIX ABL 1.1.8, FAT32 ESP on `sda17`, Btrfs root on `sda18`), Architecture A has three practical advantages:
+On ARM64 handhelds such as the AYN Odin 2 Portal (SM8550, ROCKNIX ABL 1.1.8, FAT32 ESP on `sda17`, Btrfs root on `sda18`), Architecture A has four practical advantages:
 
-1. **Zero brick risk during development**: Every build can be tested over USB with `fastboot boot omaboot.img` before installing anything to `/boot/KERNEL`.
-2. **Full hardware reuse**: Mainline Linux already provides display (`CONFIG_DRM_MSM`, `CONFIG_DRM_FBDEV_EMULATION`), Btrfs (`CONFIG_BTRFS_FS`), gamepad/touch/button `evdev` drivers, USB gadget Ethernet (`192.168.77.2`), and `kexec` (`CONFIG_KEXEC`, `CONFIG_KEXEC_FILE`).
-3. **Fast path for snapshots**: Booting the default `/@` subvolume or any Snapper snapshot (`/@/.snapshots/<N>/snapshot`) on the same kernel uses `mount` + `switch_root` directly without reloading a second kernel.
+1. Zero brick risk during development: every build can be tested over USB with `fastboot boot omaboot.img` before installing anything to `/boot/KERNEL`.
+2. Full mainline hardware reuse: Linux already provides display (`CONFIG_DRM_MSM`, `CONFIG_DRM_FBDEV_EMULATION`), Btrfs (`CONFIG_BTRFS_FS`), `overlayfs` (`CONFIG_OVERLAY_FS`), gamepad/touch/button `evdev` drivers, USB gadget Ethernet (`192.168.77.2`), and `kexec` (`CONFIG_KEXEC`, `CONFIG_KEXEC_FILE`).
+3. Fast path for snapshots: booting the default `/@` subvolume or any read-only Snapper snapshot (`/@/.snapshots/<N>/snapshot`) on the same kernel uses `mount` plus `switch_root` directly without reloading a second kernel.
+4. Continuous visual handoff: Omaboot reads the desktop theme colors directly from Btrfs before mounting `/newroot`, holds `KD_GRAPHICS` across `switch_root`, and hands the framebuffer to a matching Plymouth theme and non-master DRM hold helper until the Wayland compositor takes over.
 
 ## Boot flow
 
 ```text
 Device ABL (slot A, untouched)
   -> loads Android boot.img v0 (Linux kernel + Omaboot initramfs)
-    -> mounts Btrfs top-level root read-only to scan @/.snapshots/*/info.xml
+    -> mounts devtmpfs, proc, sysfs, tmpfs (/run), waits for root + /dev/fb0
+    -> mounts Btrfs top-level root read-only to:
+         1. scan @/.snapshots/*/info.xml (sorted newest first)
+         2. read @home/*/.local/state/omarchy/current/theme/colors.toml (or /boot/omaboot-theme.toml)
     -> mounts FAT32 ESP read-only to scan /boot/loader/entries/*.conf and /boot/KERNEL*
-    -> renders DRM/KMS or /dev/fb0 menu with 8-bit smiley face monitor logo
+    -> sets KD_GRAPHICS on /dev/tty0 and renders the themed /dev/fb0 menu
     -> waits for countdown or evdev input (D-pad, Volume, Power, Touch, Keyboard)
-      1. Default /@ or Snapper snapshot  -> mount subvol + switch_root /newroot /sbin/init
-      2. Alternate kernel (BLS / ESP)    -> kexec_file_load + reboot(LINUX_REBOOT_CMD_KEXEC)
-      3. USB RAM Recovery Shell          -> USB gadget 192.168.77.2 + recovery sshd
-      4. Reboot / Power off              -> sync + reboot syscall
+      1. Default /@ subvolume            -> mount rw + paint splash + switch_root /newroot /sbin/init
+      2. Read-only Snapper snapshot      -> load overlay.ko (finit_module) if needed
+                                         -> mount snapshot ro + tmpfs upper/work -> overlayfs /newroot
+                                         -> patch RAM /etc/fstab root entry -> paint splash -> switch_root
+      3. Alternate kernel (BLS / ESP)    -> extract boot.img v0 if needed -> kexec_file_load + reboot
+      4. USB RAM Recovery Shell          -> exec /bootstrap-init (USB gadget 192.168.77.2 + sshd)
+      5. Reboot / Power off              -> sync + reboot syscall
 ```
+
+## Framebuffer rendering and display handoff
+
+- Stride and rotation: `src/fbdev.rs` reads `FBIOGET_VSCREENINFO` and `FBIOGET_FSCREENINFO`, honors `line_length` row padding (for example, `1080x1920` at `32bpp` with `stride=4352` on the Odin 2 Portal), and rotates logical landscape frames (`omaboot.rotate=90|180|270`) into the physical panel layout.
+- Synchronous DRM flush: `Framebuffer::present` writes the backbuffer from offset `0` via `write_all` rather than relying on `mmap`-only updates, triggering DRM `fbdev` deferred-I/O damage flush on both hardware (`msmdrmfb`) and virtual (`bochs-drm` / `virtio-gpu`) drivers.
+- Quiet boot and splash retention: when `quiet` is on the kernel command line, `src/runtime.rs` suppresses `/dev/console` output before the first log line while still recording `/run/omaboot/boot.log`. Before `switch_root`, Omaboot paints the themed splash card and leaves `/dev/tty0` in `KD_GRAPHICS` mode so fbcon does not blank or draw text lines during early systemd startup.
+- Plymouth and compositor handoff: `plymouth/omaboot.script` renders pre-rotated PNG sprites generated by `omaboot --render-plymouth-dir /var/lib/omaboot-plymouth`. Because the asset directory is owned by the desktop user, `~/.config/omarchy/hooks/theme-set.d/80-omaboot-theme.sh` updates the boot and shutdown PNGs without `sudo` on every theme change. At session startup, `plymouth/omaboot-plymouth-handoff` holds a non-master file descriptor on `/dev/dri/card0` while running `plymouth quit --retain-splash`, preventing `drm_lastclose` from restoring the text console before Hyprland claims DRM master.
+
+## Writable Snapper snapshot boot (`overlayfs`)
+
+Snapper creates read-only snapshots under `/@/.snapshots/<N>/snapshot`. Booting a read-only Btrfs subvolume directly fails on desktop systems that need writable `/etc`, `/var`, and `/tmp`.
+
+When a read-only snapshot is selected, `src/runtime.rs`:
+
+1. Checks `/proc/filesystems` for `overlay`. If absent, loads `/usr/lib/modules/overlay.ko` (or `/lib/modules/overlay.ko`) with the `finit_module` syscall.
+2. Mounts the chosen snapshot subvolume read-only at `/run/omaboot/snap-lower`.
+3. Mounts a `tmpfs` at `/run/omaboot/snap-rw` with `upper/` and `work/` directories.
+4. Mounts `overlay` onto `/newroot` (`lowerdir=/run/omaboot/snap-lower,upperdir=.../upper,workdir=.../work`).
+5. Comments out the `/` mount entry in the RAM upper `/newroot/etc/fstab` so `systemd-remount-fs` does not attempt to remount the underlying read-only snapshot subvolume read-write.
+
+The on-disk snapshot remains untouched and all changes stay in RAM until reboot.
+
+## Auto-theming (`colors.toml`)
+
+`src/theme.rs` parses flat `key = "#RRGGBB"` TOML tables with no external crate dependencies. At boot it checks:
+
+1. `/boot/omaboot-theme.toml` on the FAT32 ESP (explicit override).
+2. `@home/*/.local/state/omarchy/current/theme/colors.toml` on the mounted Btrfs top-level root.
+
+The palette maps `background`, `foreground`, `accent`, `color0` through `color15`, and optional `selection_background` / `selection_foreground` into both UI colors and the 8-bit smiley face monitor palette (`chassis`, `bezel`, `screen`, `glow`, `accent`), with automatic luminance checks so light themes (`catppuccin-latte` and similar) keep crisp text contrast.
+
+## Kernel command line options
+
+| Parameter | Default | Purpose |
+|---|---|---|
+| `omaboot.root=<PARTNAME\|/dev/...>` | `OMARCHY_ROOT` | GPT partition name or device path for the Btrfs root |
+| `omaboot.boot=<PARTNAME\|/dev/...>` | `OMARCHY_BOOT` | GPT partition name or device path for the FAT32 ESP |
+| `omaboot.subvol=<subvol>` | `/@` | Default Btrfs subvolume booted by entry `0` |
+| `omaboot.timeout=<seconds>` | `3` | Auto-boot countdown seconds (`0` disables timeout) |
+| `omaboot.select=<index>` | `0` | Initial highlighted menu row |
+| `omaboot.rotate=<0\|90\|180\|270>` | `0` | Counter-clockwise framebuffer rotation for portrait panels |
+| `omaboot.init=<path>` | `/sbin/init` | Init binary executed inside `/newroot` after `switch_root` |
+| `omaboot.recovery=1` | off | Skip the menu and jump straight to `/bootstrap-init` |
+| `omaboot.console_input=1` | off | Enable serial `/dev/console` key navigation alongside `evdev` |
+| `rootflags=<opts>` | none | Optional extra mount options forwarded to Btrfs root mount |
+| `quiet` | off | Suppress `/dev/console` progress lines (keeps `/run/omaboot/boot.log`) |
 
 ## Required kernel config
 
-Verified built-in on the Odin 2 Portal `7.4.0-rc4-npu-ll-portal-clean+` kernel on 2026-12-15:
+Verified on the AYN Odin 2 Portal `7.4.0-rc4-npu-ll-portal-clean+` kernel on 2026-12-15:
 
 - `CONFIG_KEXEC_CORE=y`
 - `CONFIG_KEXEC=y`
 - `CONFIG_KEXEC_FILE=y`
-- `CONFIG_DRM_MSM=y`
+- `CONFIG_DRM_MSM=y` (or target platform DRM driver)
 - `CONFIG_DRM_FBDEV_EMULATION=y`
 - `CONFIG_FRAMEBUFFER_CONSOLE=y`
 - `CONFIG_BTRFS_FS=y`
+- `CONFIG_OVERLAY_FS=y` or `CONFIG_OVERLAY_FS=m` (bundle `overlay.ko` with `scripts/build-initramfs.py --overlay-module`)
 
 ## Input mapping
 
-All navigation works with hardware controls present at early boot:
+All navigation works with early-boot `evdev` devices (`/dev/input/event*`) plus touchscreen row hit-testing:
 
 | Action | Gamepad | Hardware keys | Keyboard |
 |---|---|---|---|
@@ -50,8 +104,9 @@ All navigation works with hardware controls present at early boot:
 | Pause countdown | Any mapped key | Any mapped key | Space |
 | USB recovery | Menu entry | Menu entry | `R` |
 
-## Testing policy
+## Testing and verification
 
-- Desktop unit tests (`cargo test`) cover Snapper XML parsing, BLS/ESP discovery, `evdev` decoding, menu state transitions, boot execution plans, logo grid invariants, and offscreen PPM rendering.
+- Desktop unit tests (`cargo test`) cover Snapper XML parsing, BLS/ESP discovery, Android `boot.img` v0 parsing, `evdev` decoding, menu state transitions, boot execution plans, `colors.toml` theme parsing, logo invariants, PNG encoding, and offscreen PPM rendering.
+- End-to-end PID 1 verification (`scripts/test-qemu.py`) boots the real Linux kernel in headless QEMU against a synthesized GPT disk with real Btrfs `@` and read-only Snapper snapshots, verifies live `/dev/fb0` rendering, and asserts both `default-root` (`switch_root` to `/@`) and `snapshot-overlay` (writable `overlayfs` boot of a read-only snapshot).
 - Never run live `uinput`, keyboard injection, ALSA, or PipeWire tests on an interactive desktop.
 - Hardware tests on a physical handheld start with `fastboot boot` over USB and require explicit device-owner approval before modifying `/boot/KERNEL` or rebooting.

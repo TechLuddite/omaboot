@@ -147,7 +147,10 @@ options rootflags=subvol=/@,compress=zstd:1
         assert_eq!(entry.title, "Linux 7.4-rc4 Portal Mainline");
         assert_eq!(entry.version.as_deref(), Some("7.4.0-rc4-npu-ll"));
         assert_eq!(entry.linux, PathBuf::from("/boot/Image-7.4-rc4"));
-        assert_eq!(entry.initrd, Some(PathBuf::from("/boot/initramfs-7.4-rc4.img")));
+        assert_eq!(
+            entry.initrd,
+            Some(PathBuf::from("/boot/initramfs-7.4-rc4.img"))
+        );
         assert_eq!(
             entry.devicetree,
             Some(PathBuf::from("/boot/dtbs/qcs8550-ayntec-odin2portal.dtb"))

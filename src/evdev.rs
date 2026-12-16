@@ -38,11 +38,10 @@ impl InputMux {
                 let path = format!("/dev/input/{ev_name}");
                 if let Ok(fd) = sys::open_nonblock_ro(&path) {
                     drain_fd(fd);
-                    let dev_name = fs::read_to_string(format!(
-                        "/sys/class/input/{ev_name}/device/name"
-                    ))
-                    .map(|s| s.trim().to_string())
-                    .unwrap_or_else(|_| "unknown".to_string());
+                    let dev_name =
+                        fs::read_to_string(format!("/sys/class/input/{ev_name}/device/name"))
+                            .map(|s| s.trim().to_string())
+                            .unwrap_or_else(|_| "unknown".to_string());
                     evdev_devs.push(EvdevDevice {
                         fd,
                         path,
@@ -53,7 +52,9 @@ impl InputMux {
         }
 
         let console_fd = if include_console {
-            sys::open_nonblock_ro("/dev/console").ok().inspect(|&fd| drain_fd(fd))
+            sys::open_nonblock_ro("/dev/console")
+                .ok()
+                .inspect(|&fd| drain_fd(fd))
         } else {
             None
         };

@@ -216,7 +216,16 @@ pub fn tty_set_graphics_mode(fd: RawFd, graphics: bool) {
 }
 
 pub fn mmap_rw(fd: RawFd, len: usize) -> io::Result<*mut u8> {
-    let ptr = unsafe { mmap(ptr::null_mut(), len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) };
+    let ptr = unsafe {
+        mmap(
+            ptr::null_mut(),
+            len,
+            PROT_READ | PROT_WRITE,
+            MAP_SHARED,
+            fd,
+            0,
+        )
+    };
     if ptr as isize == -1 {
         Err(io::Error::last_os_error())
     } else {
@@ -393,7 +402,8 @@ pub fn native_switch_root(newroot: &str, init_path: &str) -> io::Result<()> {
     // Best-effort clear old initramfs files on root_dev to reclaim RAM.
     clear_same_dev(Path::new("/"), root_dev);
 
-    let c_newroot = CString::new(newroot).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let c_newroot =
+        CString::new(newroot).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     if unsafe { chdir(c_newroot.as_ptr()) } != 0 {
         return Err(io::Error::last_os_error());
     }

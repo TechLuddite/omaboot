@@ -82,17 +82,11 @@ fn main() {
             }
             "--width" => {
                 i += 1;
-                width = args
-                    .get(i)
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(width);
+                width = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(width);
             }
             "--height" => {
                 i += 1;
-                height = args
-                    .get(i)
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(height);
+                height = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(height);
             }
             "--scale" => {
                 i += 1;
@@ -111,10 +105,7 @@ fn main() {
             }
             "--select" => {
                 i += 1;
-                select_idx = args
-                    .get(i)
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(0);
+                select_idx = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(0);
             }
             other => {
                 eprintln!("Unknown argument: {other}");
@@ -131,7 +122,10 @@ fn main() {
             eprintln!("Failed to write SVG {}: {err}", svg_out.display());
             process::exit(1);
         }
-        println!("Wrote 8-bit smiley face monitor SVG to {}", svg_out.display());
+        println!(
+            "Wrote 8-bit smiley face monitor SVG to {}",
+            svg_out.display()
+        );
         return;
     }
 
@@ -210,7 +204,10 @@ fn main() {
 
     if let Some(dir) = plymouth_dir {
         if let Err(err) = render_plymouth_dir(&dir, &theme) {
-            eprintln!("Failed to render Plymouth assets to {}: {err}", dir.display());
+            eprintln!(
+                "Failed to render Plymouth assets to {}: {err}",
+                dir.display()
+            );
             process::exit(1);
         }
         println!(
