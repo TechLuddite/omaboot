@@ -47,14 +47,28 @@ Theme=omaboot
 ShowDelay=0
 EOF
 
-# Retain the Plymouth splash across autologin getty/uwsm startup until the compositor takes DRM master.
+# Install DRM-hold handoff helper so Plymouth stays active across autologin
+# and avoids a drm_lastclose console flash before the Wayland compositor starts.
+USER_UID="$(id -u "$USER_NAME")"
+install -d -m 0755 /usr/local/libexec
+install -m 0755 "$SCRIPT_DIR/omaboot-plymouth-handoff" /usr/local/libexec/omaboot-plymouth-handoff
+
 install -d -m 0755 /etc/systemd/system/plymouth-quit.service.d
-cat > /etc/systemd/system/plymouth-quit.service.d/10-omaboot-retain.conf <<'EOF'
+cat > /etc/systemd/system/plymouth-quit.service.d/10-omaboot-retain.conf <<EOF
+[Service]
+Type=simple
+RemainAfterExit=no
+ExecStart=
+ExecStart=-/usr/local/libexec/omaboot-plymouth-handoff $USER_UID
+EOF
+
+install -d -m 0755 /etc/systemd/system/plymouth-quit-wait.service.d
+cat > /etc/systemd/system/plymouth-quit-wait.service.d/10-omaboot-nowait.conf <<'EOF'
 [Service]
 ExecStart=
-ExecStart=-/usr/bin/plymouth quit --retain-splash
+ExecStart=/usr/bin/true
 EOF
 
 systemctl daemon-reload 2>/dev/null || true
 
-echo "Installed Omaboot Plymouth theme and theme-set hook for $USER_NAME."
+echo "Installed Omaboot Plymouth theme, DRM handoff helper, and theme-set hook for $USER_NAME."
